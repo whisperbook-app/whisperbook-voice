@@ -1,0 +1,806 @@
+use serde_json::{json, Value};
+use whisperbook_voice::*;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    grants: Vec<ArtifactRef>,
+    script: ArtifactRef,
+    profile: ExecutionProfile,
+}
+fn obj(id: &str, v: Value) -> Value {
+    let mut v = v;
+    v["schema_id"] = json!(format!("whisperbook.{id}"));
+    v["schema_version"] = json!(1);
+    v
+}
+impl Fixture {
+    fn neural(text: &str, language: &str) -> Self {
+        let mut f = Self::new("supertonic3", text, language, "0");
+        let models = std::env::var("VOICE_NEURAL_MODELS").expect("set VOICE_NEURAL_MODELS");
+        let runtime = std::env::var("VOICE_NEURAL_RUNTIME").expect("set VOICE_NEURAL_RUNTIME");
+        let dependency =
+            std::env::var("VOICE_NEURAL_DEPENDENCY").expect("set VOICE_NEURAL_DEPENDENCY");
+        supertonic::install(
+            f.dir.path(),
+            models.as_ref(),
+            runtime.as_ref(),
+            &[dependency.into()],
+        )
+        .unwrap();
+        let mut script = f.get(&f.script);
+        let assignment_ref: ArtifactRef =
+            serde_json::from_value(script["voice_assignment"].clone()).unwrap();
+        let mut assignment = f.get(&assignment_ref);
+        let library_ref: ArtifactRef =
+            serde_json::from_value(assignment["voice_library"].clone()).unwrap();
+        let mut library = f.get(&library_ref);
+        let assets = supertonic::assets();
+        f.grants.extend(assets.clone());
+        f.profile.model_assets = assets.clone();
+        f.profile.settings =
+            json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42});
+        library["voices"][0]["model_assets"] = json!(assets);
+        library["voices"][0]["license"] = supertonic::pack()["license"].clone();
+        let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+        let library = store.put_json(&library).unwrap();
+        f.grants.push(library.clone());
+        assignment["voice_library"] = json!(library);
+        let assignment = store.put_json(&assignment).unwrap();
+        f.grants.push(assignment.clone());
+        script["voice_assignment"] = json!(assignment);
+        f.script = store.put_json(&script).unwrap();
+        f.grants.push(f.script.clone());
+        f
+    }
+    fn new(engine: &str, text: &str, language: &str, preset: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), vec![]).unwrap();
+        let mut grants = vec![];
+        let mut put = |v: Value| {
+            let r = store.put_json(&v).unwrap();
+            grants.push(r.clone());
+            r
+        };
+        let reading = put(obj(
+            "reading_book",
+            json!({"language":language,"blocks":[{"block_id":"b","text":text}]}),
+        ));
+        let library = put(obj(
+            "voice_library",
+            json!({"voices":[{"voice_id":"v","engine_id":engine,"preset_id":preset,"language":language,"license":if engine=="system-say"{"Apple system license"}else{"synthetic test fixture"},"model_assets":[]}]}),
+        ));
+        let cast = put(obj(
+            "cast_candidates",
+            json!({"mention_sets":[],"candidates":[{"candidate_id":"c","labels":["Alice"],"evidence":[]}]}),
+        ));
+        let assignment = put(obj(
+            "voice_assignment",
+            json!({"voice_library":library,"cast_candidates":cast,"assignments":[],"narrator_voice_id":"v"}),
+        ));
+        let script = put(obj(
+            "script",
+            json!({"reading_book":reading,"voice_assignment":assignment,"chapter_id":"ch","utterances":[{"utterance_id":"u","block_id":"b","range":{"start":0,"end":text.len()},"text":text,"speaker_kind":"narrator","voice_id":"v","pause_after_ms":50}]}),
+        ));
+        let profile = ExecutionProfile {
+            profile_id: format!("{engine}-v1"),
+            adapter_id: ADAPTER.into(),
+            adapter_version: VERSION.into(),
+            model_assets: vec![],
+            settings: json!({}),
+        };
+        Self {
+            dir,
+            grants,
+            script,
+            profile,
+        }
+    }
+    fn run(&mut self, op: &str, payload: Value) -> (Result<()>, Vec<Value>) {
+        let inv = Invocation {
+            execution_id: "exec".into(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            request: Request {
+                operation_id: op.into(),
+                operation_version: 1,
+                payload,
+                input_artifacts: self.grants.clone(),
+                required_features: vec![],
+                execution_profile: self.profile.clone(),
+            },
+        };
+        let mut events = vec![];
+        let result = execute(&inv, self.dir.path(), Limits::default(), |e| events.push(e));
+        for e in &events {
+            if e["type"] == "artifact" || e["type"] == "audio_chunk" {
+                let r: ArtifactRef = serde_json::from_value(if e["type"] == "artifact" {
+                    e["artifact"].clone()
+                } else {
+                    e["audio"].clone()
+                })
+                .unwrap();
+                self.grants.push(r);
+            }
+        }
+        (result, events)
+    }
+    fn prepared(&mut self) -> ArtifactRef {
+        let (r, events) = self.run(
+            "voice.prepare",
+            json!({"script":self.script,"utterance_id":"u"}),
+        );
+        r.unwrap();
+        output(&events, "render_request")
+    }
+    fn get(&self, r: &ArtifactRef) -> Value {
+        Store::new(self.dir.path(), self.grants.clone())
+            .unwrap()
+            .read_json(r)
+            .unwrap()
+    }
+    fn synth(&mut self, r: &ArtifactRef) -> (ArtifactRef, Vec<Value>) {
+        let (ok, events) = self.run("voice.synthesize", json!({"render_request":r}));
+        ok.unwrap();
+        (output(&events, "take"), events)
+    }
+}
+
+#[test]
+#[ignore = "Actual neural EN/FR inference; requires the pinned pack and sherpa-onnx runtime"]
+fn actual_supertonic_speech_en_fr() {
+    let output_dir = std::env::var("VOICE_SMOKE_OUTPUT").unwrap_or_else(|_| "smoke-output".into());
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let mut report = vec![];
+    for (language, text) in [
+        ("en", "The morning light fell across the open book."),
+        ("fr", "La lumière du matin éclairait les pages du livre."),
+    ] {
+        let mut f = Fixture::neural(text, language);
+        let started = std::time::Instant::now();
+        let render = f.prepared();
+        let render_json = f.get(&render);
+        assert_eq!(render_json["engine_id"], "supertonic3");
+        assert_eq!(render_json["settings"]["sample_rate"], 44100);
+        for setting in ["sample_rate", "num_steps", "num_threads", "speed", "seed"] {
+            assert_eq!(
+                canonical(&render_json["settings"][setting]).unwrap(),
+                canonical(&f.profile.settings[setting]).unwrap()
+            );
+        }
+        let (take, events) = f.synth(&render);
+        let elapsed = started.elapsed().as_millis();
+        let engine_work = f.dir.path().join("engine-work");
+        let stage_names = || {
+            std::fs::read_dir(&engine_work)
+                .unwrap()
+                .map(|v| v.unwrap().file_name())
+                .collect::<Vec<_>>()
+        };
+        let stage_before = stage_names();
+        let warm_started = std::time::Instant::now();
+        let (warm_take, _) = f.synth(&render);
+        let warm_ms = warm_started.elapsed().as_millis();
+        assert_eq!(
+            stage_before,
+            stage_names(),
+            "Warm utterances reuse the same private model session"
+        );
+        assert_ne!(f.get(&take)["take_id"], f.get(&warm_take)["take_id"]);
+        let take_json = f.get(&take);
+        let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+        let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+        let wav_bytes = store.read(&audio).unwrap();
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(&wav_bytes)).unwrap();
+        let pcm: Vec<i16> = reader.samples::<i16>().map(|v| v.unwrap()).collect();
+        assert_eq!(reader.spec().sample_rate, 44100);
+        assert!(pcm.len() > 44100 && pcm.iter().any(|x| x.abs() > 100));
+        let mut chunks = Vec::new();
+        for e in events.iter().filter(|e| e["type"] == "audio_chunk") {
+            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
+            chunks.extend(store.read(&r).unwrap());
+        }
+        assert_eq!(
+            chunks,
+            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
+        );
+        f.run(
+            "voice.export",
+            json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
+        )
+        .0
+        .unwrap();
+        let wav_path =
+            std::path::Path::new(&output_dir).join(format!("supertonic3-{language}.wav"));
+        std::fs::write(wav_path, wav_bytes).unwrap();
+        report.push(json!({"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"chunk_wav_parity":true,"subjective_quality":"not assessed"}));
+        wb_voice_release_models();
+        assert!(
+            stage_names().is_empty(),
+            "Idle release removes private staging files"
+        );
+    }
+    std::fs::write(
+        std::path::Path::new(&output_dir).join("supertonic3-smoke.json"),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
+}
+fn output(events: &[Value], id: &str) -> ArtifactRef {
+    let id = format!("whisperbook.{id}");
+    serde_json::from_value(
+        events
+            .iter()
+            .find(|e| e["type"] == "artifact" && e["artifact"]["schema_id"] == id)
+            .unwrap()["artifact"]
+            .clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn bilingual_maps_preserve_utf8_boundaries_and_intent() {
+    for (text, want) in [
+        ("“Hello…”, she said.", "\"Hello...\", she said."),
+        ("« L’été\u{202f}! »", "\" L'été ! \""),
+    ] {
+        let (realized, map) = normalize(text, "system-say", 7).unwrap();
+        assert_eq!(realized, want);
+        for segment in map {
+            let r = &segment["reading_range"];
+            let e = &segment["engine_range"];
+            assert!(text
+                .get(
+                    r["start"].as_u64().unwrap() as usize - 7
+                        ..r["end"].as_u64().unwrap() as usize - 7
+                )
+                .is_some());
+            assert!(realized
+                .get(e["start"].as_u64().unwrap() as usize..e["end"].as_u64().unwrap() as usize)
+                .is_some());
+        }
+    }
+}
+#[test]
+fn durable_chunks_equal_final_pcm_and_takes_have_attempt_identity() {
+    let mut f = Fixture::new("diagnostic", "Bonjour le monde !", "fr", "tone");
+    let render = f.prepared();
+    let (take, events) = f.synth(&render);
+    let take_json = f.get(&take);
+    let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let bytes = store.read(&audio).unwrap();
+    let mut wav = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+    let final_pcm: Vec<i16> = wav.samples::<i16>().map(|s| s.unwrap()).collect();
+    let mut pcm = vec![];
+    let mut end = 0;
+    for (seq, e) in events.iter().enumerate() {
+        assert_eq!(e["sequence"], seq);
+        if e["type"] == "audio_chunk" {
+            assert_eq!(e["sample_range"]["start_frame"], end);
+            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
+            let b = store.read(&r).unwrap();
+            assert_eq!(sha(&b), r.sha256);
+            pcm.extend(b.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
+            end = e["sample_range"]["end_frame"].as_u64().unwrap();
+        }
+    }
+    assert_eq!(pcm, final_pcm);
+    assert_eq!(end, final_pcm.len() as u64);
+    let (take2, _) = f.synth(&render);
+    assert_ne!(f.get(&take)["take_id"], f.get(&take2)["take_id"]);
+    assert_eq!(
+        f.get(&take)["render_request"],
+        f.get(&take2)["render_request"]
+    );
+    assert_eq!(
+        events.last().unwrap()["result"]["implementation_provenance"]["diagnostic"],
+        true
+    );
+}
+#[test]
+fn invalid_profile_rate_and_utf8_ranges_fail() {
+    let mut f = Fixture::new("diagnostic", "Été.", "fr", "tone");
+    for settings in [
+        json!({"sample_rate":0}),
+        json!({"rate_wpm":-1}),
+        json!({"rate_wpm":1.5}),
+        json!({"unknown":1}),
+    ] {
+        f.profile.settings = settings;
+        assert!(f
+            .run(
+                "voice.prepare",
+                json!({"script":f.script,"utterance_id":"u"})
+            )
+            .0
+            .is_err());
+    }
+    f.profile.settings = json!({});
+    let mut script = f.get(&f.script);
+    script["utterances"][0]["range"]["start"] = json!(1);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    f.script = store.put_json(&script).unwrap();
+    f.grants.push(f.script.clone());
+    assert_eq!(
+        f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"})
+        )
+        .0
+        .unwrap_err()
+        .code,
+        "invalid_range"
+    );
+    f.profile.profile_id = "imaginary".into();
+    assert_eq!(
+        f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"})
+        )
+        .0
+        .unwrap_err()
+        .code,
+        "unsupported_profile"
+    );
+}
+#[test]
+fn transitive_grants_hash_and_atomic_existing_objects() {
+    let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+    let script = f.script.clone();
+    f.grants = vec![script.clone()];
+    assert_eq!(
+        f.run("voice.prepare", json!({"script":script,"utterance_id":"u"}))
+            .0
+            .unwrap_err()
+            .code,
+        "undeclared_artifact"
+    );
+    let store = Store::new(f.dir.path(), vec![]).unwrap();
+    let r = store
+        .put("whisperbook.audio_bytes", "audio/pcm", b"abc")
+        .unwrap();
+    assert_eq!(
+        store
+            .put("whisperbook.audio_bytes", "audio/pcm", b"abc")
+            .unwrap(),
+        r
+    );
+    std::fs::write(f.dir.path().join("objects").join(&r.sha256), b"bad").unwrap();
+    assert_eq!(
+        store
+            .put("whisperbook.audio_bytes", "audio/pcm", b"abc")
+            .unwrap_err()
+            .code,
+        "artifact_collision"
+    );
+    assert_eq!(
+        std::fs::read(f.dir.path().join("objects").join(&r.sha256)).unwrap(),
+        b"bad"
+    );
+}
+#[test]
+fn timing_and_frozen_export_reject_stale_audio() {
+    let mut f = Fixture::new("diagnostic", "A single sentence.", "en", "tone");
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    let (ok, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+    ok.unwrap();
+    let timing = output(&events, "timing");
+    let (ok, _) = f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[take],"timings":[timing],"format":"wav"}),
+    );
+    ok.unwrap();
+    let mut stale = f.get(&timing);
+    stale["audio"] = json!(render);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let stale = store.put_json(&stale).unwrap();
+    f.grants.push(stale.clone());
+    assert_eq!(
+        f.run(
+            "voice.export",
+            json!({"script":f.script,"takes":[take],"timings":[stale],"format":"wav"})
+        )
+        .0
+        .unwrap_err()
+        .code,
+        "stale_timing"
+    );
+    let mut script = f.get(&f.script);
+    script["utterances"][0]["voice_id"] = json!("missing");
+    let changed = store.put_json(&script).unwrap();
+    f.grants.push(changed.clone());
+    assert_eq!(
+        f.run(
+            "voice.export",
+            json!({"script":changed,"takes":[take],"timings":[],"format":"wav"})
+        )
+        .0
+        .unwrap_err()
+        .code,
+        "unsupported_voice"
+    );
+}
+#[test]
+fn multi_sentence_timing_is_not_fabricated() {
+    let mut f = Fixture::new("diagnostic", "One. Two.", "en", "tone");
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    assert_eq!(
+        f.run("voice.timing", json!({"take":take,"render_request":render}))
+            .0
+            .unwrap_err()
+            .code,
+        "unsupported_timing"
+    );
+}
+#[test]
+fn suggestion_uses_only_frozen_library() {
+    let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+    let script = f.get(&f.script);
+    let assignment = f.get(&serde_json::from_value(script["voice_assignment"].clone()).unwrap());
+    let (ok,events)=f.run("voice.suggest",json!({"cast_candidates":assignment["cast_candidates"],"voice_library":assignment["voice_library"]}));
+    ok.unwrap();
+    let v = f.get(&output(&events, "voice_assignment"));
+    assert_eq!(v["narrator_voice_id"], "v");
+    assert_eq!(v["assignments"][0]["candidate_id"], "c");
+}
+#[test]
+fn android_prepare_has_pinned_native_state() {
+    let mut f = Fixture::new("android-system-tts", "Bonjour !", "fr", "installed-fr");
+    f.profile.settings = json!({"platform_voice_fingerprint":"fr-fr-x-system/offline","system_engine_version":"test-1","sample_rate":22050});
+    let render = f.prepared();
+    assert_eq!(f.get(&render)["engine_id"], "android-system-tts");
+    assert_eq!(
+        f.run("voice.synthesize", json!({"render_request":render}))
+            .0
+            .unwrap_err()
+            .code,
+        "unsupported_operation"
+    );
+}
+#[test]
+fn cancellation_emits_terminal_cancelled() {
+    let f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+    let limits = Limits::default();
+    limits
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let inv = Invocation {
+        execution_id: "e".into(),
+        attempt_id: "a".into(),
+        request: Request {
+            operation_id: "voice.prepare".into(),
+            operation_version: 1,
+            payload: json!({"script":f.script,"utterance_id":"u"}),
+            input_artifacts: f.grants,
+            required_features: vec![],
+            execution_profile: f.profile,
+        },
+    };
+    let mut events = vec![];
+    assert!(execute(&inv, f.dir.path(), limits, |e| events.push(e)).is_err());
+    assert_eq!(events.last().unwrap()["type"], "cancelled");
+}
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "Explicit system-licensed EN/FR speech smoke; run with --ignored"]
+fn actual_system_speech_en_fr() {
+    let out = std::env::var_os("VOICE_SMOKE_OUTPUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("whisperbook-voice-speech"));
+    std::fs::create_dir_all(&out).unwrap();
+    for (lang, preset, text) in [
+        (
+            "en",
+            "Samantha",
+            "Hello. This is an actual local speech synthesis test.",
+        ),
+        (
+            "fr",
+            "Thomas",
+            "Bonjour. Ceci est un test de synthèse vocale locale.",
+        ),
+    ] {
+        let mut f = Fixture::new("system-say", text, lang, preset);
+        let render = f.prepared();
+        let (take, events) = f.synth(&render);
+        let t = f.get(&take);
+        let audio: ArtifactRef = serde_json::from_value(t["audio"].clone()).unwrap();
+        let bytes = Store::new(f.dir.path(), f.grants.clone())
+            .unwrap()
+            .read(&audio)
+            .unwrap();
+        assert!(bytes.len() > 22050);
+        let mut wav = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(wav.samples::<i16>().any(|v| v.unwrap().abs() > 100));
+        std::fs::write(out.join(format!("{lang}.wav")), bytes).unwrap();
+        std::fs::write(
+            out.join(format!("{lang}-events.ndjson")),
+            events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            out.join(format!("{lang}-take.json")),
+            canonical(&t).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            events.last().unwrap()["result"]["implementation_provenance"]["diagnostic"],
+            false
+        );
+    }
+}
+
+#[test]
+fn external_native_is_pinned_and_enforces_process_deadlines() {
+    let mut f = Fixture::new(
+        "external-native",
+        "Native adapter fixture.",
+        "en",
+        "fixture",
+    );
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(
+            &mut bytes,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 22050,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..1000 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    let source = f.dir.path().join("native_fixture.rs");
+    let executable = f.dir.path().join("native-fixture");
+    std::fs::write(
+        &source,
+        format!(
+            "use std::io::Write; fn main() {{ std::io::stdout().write_all(&{:?}).unwrap(); }}",
+            bytes.into_inner()
+        ),
+    )
+    .unwrap();
+    assert!(std::process::Command::new("rustc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .status()
+        .unwrap()
+        .success());
+    let profiles = f.dir.path().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    let mut config = json!({"executable":executable,"executable_sha256":sha(&std::fs::read(&executable).unwrap()),"args":[],"license":"Synthetic silent adapter protocol fixture, not speech","languages":["en"],"preset_ids":["fixture"],"model_sha256":[]});
+    std::fs::write(
+        profiles.join("external-native-v1.json"),
+        canonical(&config).unwrap(),
+    )
+    .unwrap();
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    assert_eq!(f.get(&take)["sample_frames"], 1000);
+    config["executable_sha256"] = json!("0".repeat(64));
+    std::fs::write(
+        profiles.join("external-native-v1.json"),
+        canonical(&config).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.run("voice.synthesize", json!({"render_request":render}))
+            .0
+            .unwrap_err()
+            .code,
+        "profile_drift"
+    );
+    config["executable"] = json!("/bin/sleep");
+    config["executable_sha256"] = json!(sha(&std::fs::read("/bin/sleep").unwrap()));
+    config["args"] = json!(["3"]);
+    std::fs::write(
+        profiles.join("external-native-v1.json"),
+        canonical(&config).unwrap(),
+    )
+    .unwrap();
+    let render = f.prepared();
+    let inv = Invocation {
+        execution_id: "e".into(),
+        attempt_id: "a".into(),
+        request: Request {
+            operation_id: "voice.synthesize".into(),
+            operation_version: 1,
+            payload: json!({"render_request":render}),
+            input_artifacts: f.grants.clone(),
+            required_features: vec![],
+            execution_profile: f.profile.clone(),
+        },
+    };
+    let limits = Limits {
+        max_engine_ms: 30,
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(
+        execute(&inv, f.dir.path(), limits, |_| {})
+            .unwrap_err()
+            .code,
+        "limit_exceeded"
+    );
+    assert!(started.elapsed().as_secs() < 2);
+}
+#[test]
+fn forged_render_cannot_override_frozen_script() {
+    let mut f = Fixture::new("diagnostic", "Original.", "en", "tone");
+    let render = f.prepared();
+    let mut forged = f.get(&render);
+    forged["engine_text"] = json!("Different.");
+    forged["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("effective_key");
+    forged["settings"]["effective_key"] = json!(sha(&canonical(&forged).unwrap()));
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let r = store.put_json(&forged).unwrap();
+    f.grants.push(r.clone());
+    assert_eq!(
+        f.run("voice.synthesize", json!({"render_request":r}))
+            .0
+            .unwrap_err()
+            .code,
+        "invalid_render"
+    );
+}
+
+#[test]
+fn effective_identity_reuses_across_provenance_and_logical_voice_renames() {
+    let mut f = Fixture::new("diagnostic", "Same semantic sentence.", "en", "tone");
+    let original = f.prepared();
+    let original_json = f.get(&original);
+    let (take, _) = f.synth(&original);
+    let mut script = f.get(&f.script);
+    let assignment_ref: ArtifactRef =
+        serde_json::from_value(script["voice_assignment"].clone()).unwrap();
+    let mut assignment = f.get(&assignment_ref);
+    let library_ref: ArtifactRef =
+        serde_json::from_value(assignment["voice_library"].clone()).unwrap();
+    let mut library = f.get(&library_ref);
+    library["voices"][0]["voice_id"] = json!("renamed-logical-voice");
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let library = store.put_json(&library).unwrap();
+    f.grants.push(library.clone());
+    assignment["voice_library"] = json!(library);
+    assignment["narrator_voice_id"] = json!("renamed-logical-voice");
+    let assignment = store.put_json(&assignment).unwrap();
+    f.grants.push(assignment.clone());
+    script["voice_assignment"] = json!(assignment);
+    script["chapter_id"] = json!("unrelated-chapter-display-update");
+    script["utterances"][0]["voice_id"] = json!("renamed-logical-voice");
+    script["utterances"][0]["utterance_id"] = json!("renamed-script-local-id");
+    f.script = store.put_json(&script).unwrap();
+    f.grants.push(f.script.clone());
+    let (ok, events) = f.run(
+        "voice.prepare",
+        json!({"script":f.script,"utterance_id":"renamed-script-local-id"}),
+    );
+    ok.unwrap();
+    let new_render = output(&events, "render_request");
+    assert_ne!(original, new_render);
+    assert_eq!(
+        original_json["settings"]["effective_key"],
+        f.get(&new_render)["settings"]["effective_key"]
+    );
+    f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
+    )
+    .0
+    .unwrap();
+    f.profile.settings = json!({"variant_id":"explicit-regenerate-2"});
+    let (ok, events) = f.run(
+        "voice.prepare",
+        json!({"script":f.script,"utterance_id":"renamed-script-local-id"}),
+    );
+    ok.unwrap();
+    assert_ne!(
+        original_json["settings"]["effective_key"],
+        f.get(&output(&events, "render_request"))["settings"]["effective_key"]
+    );
+}
+#[test]
+fn malformed_json_and_c_abi_return_parseable_failure_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = vec![];
+    assert_eq!(
+        execute_json("{", dir.path(), Limits::default(), |v| events.push(v))
+            .unwrap_err()
+            .code,
+        "invalid_request"
+    );
+    assert_eq!(events[0]["sequence"], 0);
+    assert_eq!(events[0]["type"], "failed");
+    let path = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+    let input = std::ffi::CString::new("{\"execution_id\":\"e\",\"attempt_id\":\"a\"}").unwrap();
+    unsafe {
+        let ptr = wb_voice_call(path.as_ptr(), input.as_ptr());
+        let text = std::ffi::CStr::from_ptr(ptr).to_str().unwrap();
+        let event: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(event["execution_id"], "e");
+        assert_eq!(event["type"], "failed");
+        wb_voice_free(ptr);
+    }
+}
+
+#[test]
+fn explicit_unsupported_pronunciation_context_and_constraints_fail_honestly() {
+    for field in ["pronunciations", "context", "constraints"] {
+        let mut f = Fixture::new("diagnostic", "Original.", "en", "tone");
+        let mut script = f.get(&f.script);
+        let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+        let semantics=store.put_json(&obj("pronunciation_intents",json!({"entries":[{"intent_id":"p","written":"Original","spoken":"Different","language":"en"}]}))).unwrap();
+        f.grants.push(semantics.clone());
+        script[field] = if field == "context" {
+            json!([semantics])
+        } else {
+            json!(semantics)
+        };
+        f.script = store.put_json(&script).unwrap();
+        f.grants.push(f.script.clone());
+        let (result, events) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        assert_eq!(result.unwrap_err().code, "unsupported_semantics");
+        assert_eq!(events.last().unwrap()["error"]["code"], "unsupported");
+        assert!(!events.iter().any(|e| e["type"] == "artifact"));
+    }
+    let mut f = Fixture::new("diagnostic", "Original.", "en", "tone");
+    let mut script = f.get(&f.script);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let empty = store
+        .put_json(&obj("pronunciation_intents", json!({"entries":[]})))
+        .unwrap();
+    f.grants.push(empty.clone());
+    script["pronunciations"] = json!(empty);
+    script["context"] = json!([]);
+    f.script = store.put_json(&script).unwrap();
+    f.grants.push(f.script.clone());
+    f.prepared();
+}
+#[test]
+fn export_rejects_backwards_text_ranges_and_unjustified_boundary_confidence() {
+    let mut f = Fixture::new("diagnostic", "A sentence.", "en", "tone");
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+    result.unwrap();
+    let timing_ref = output(&events, "timing");
+    let timing = f.get(&timing_ref);
+    assert_eq!(timing["confidence"], 0.0);
+    let cases = [
+        (
+            "backwards_text",
+            json!({"intervals":[{"text_range":{"start":5,"end":8},"start_frame":0,"end_frame":100},{"text_range":{"start":0,"end":3},"start_frame":100,"end_frame":200}]}),
+        ),
+        ("confidence", json!({"confidence":0.5})),
+        ("negative_confidence", json!({"confidence":-0.1})),
+        ("granularity", json!({"granularity":"phoneme"})),
+    ];
+    for (name, changes) in cases {
+        let mut invalid = timing.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            invalid[key] = value.clone();
+        }
+        let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+        let invalid = store.put_json(&invalid).unwrap();
+        f.grants.push(invalid.clone());
+        let (result, events) = f.run(
+            "voice.export",
+            json!({"script":f.script,"takes":[take],"timings":[invalid],"format":"wav"}),
+        );
+        assert_eq!(result.unwrap_err().code, "invalid_timing", "{name}");
+        assert_eq!(events.last().unwrap()["error"]["code"], "invalid_input");
+    }
+}

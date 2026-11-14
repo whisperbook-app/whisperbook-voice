@@ -1,0 +1,264 @@
+# whisperbook-voice
+
+Independent Rust Voice processor, version 0.1.0 (MIT). Implements the five v1
+Voice operations through a library, CLI and C ABI. It has no sibling runtime or
+host-database dependency. Portable artifact and event shapes follow the
+Whisperbook contracts v1 agreement.
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo clippy --all-targets -- -D warnings
+target/debug/whisperbook-voice describe
+target/debug/whisperbook-voice execute --store /host/artifacts < invocation.json
+```
+
+Execution accepts one JSON invocation on stdin and flushes NDJSON events on
+stdout; diagnostics go to stderr. The host provides `--store`, outside portable
+requests. `STORE/objects/SHA256` contains exact raw media or RFC 8785 canonical
+JSON. Reads require full-reference input grants, including every transitive
+reference. Writes use synced temporary files and atomic no-clobber publication;
+existing unequal bytes or symlink objects are rejected.
+
+## Operations
+
+| Operation | Payload | Behavior |
+| --- | --- | --- |
+| `voice.suggest` | `{cast_candidates,voice_library}` | Stable first-library-voice proposal; no personality or quality inference. |
+| `voice.prepare` | `{script,utterance_id}` | Verify frozen text/range/voice/assets; produce RenderRequest and intended RealizedTextMap. |
+| `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; emit committed PCM chunks and a fresh TakeManifest with WAV audio. |
+| `voice.timing` | `{take,render_request}` | Exact utterance bounds for a conservatively detected single sentence; typed unsupported for multiple sentences. |
+| `voice.export` | `{script,takes,timings,format:"wav"}` | Exactly ordered explicit takes, frozen script pauses, timing digest validation, WAV and manifest. |
+
+Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
+operation uses `operation_version:1`, `execution_profile.adapter_id:
+"whisperbook-voice"`, `adapter_version:"0.1.0"`. All transitive artifacts must be
+in `input_artifacts`; the ambient store is not a grant. `required_features` is
+empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
+Use the same synthesis features in prepare, synthesize and export.
+
+## Explicit engines
+
+* `supertonic3-v1`, library `engine_id:"supertonic3"`: actual offline neural
+  speech through the sherpa-onnx 2.0.1 C ABI and ONNX Runtime CPU provider.
+  The pinned INT8 pack has ten presets (`"0"`–`"9"`: F1–F5 then M1–M5),
+  supports exact `en` and `fr` tags in this adapter, and produces mono 44.1 kHz
+  PCM. It neither invokes a sibling project nor uses Python at runtime. See
+  [pack provenance](models/README.md) and the installation instructions below.
+* `system-say-v1`, library `engine_id:"system-say"`: actual macOS `/usr/bin/say`
+  speech. Select an installed voice by `preset_id` (e.g. `Samantha` for EN,
+  `Thomas` for FR), with its explicit Apple system license in the immutable voice
+  library. These voices are OS assets, not bundled permissively licensed models.
+  Native executable SHA and OS build participate in the state pin. OS-managed
+  voice assets are not independently redistributed or guaranteed reproducible.
+* `external-native-v1`, library `engine_id:"external-native"`: trusted host
+  registration of a native model process, including ONNX implementations.
+  No weights, model packs, interpreters or processes are silently downloaded.
+* `android-system-tts-v1`, library `engine_id:"android-system-tts"`: Rust prepare
+  and timing support. The Android host performs actual native synthesis in its
+  isolated worker and publishes the same exact audio/take contracts. Requires
+  `settings.platform_voice_fingerprint` and `settings.system_engine_version`.
+  Rust synthesis returns typed unsupported for this profile.
+* `diagnostic-v1`, library `engine_id:"diagnostic"`: 250 ms test tone, explicitly
+  diagnostic in result provenance and quality observations. Never speech or
+  narration quality evidence.
+
+Non-neural profile settings are closed: optional `sample_rate` (integer 8000–48000, default
+22050), `rate_wpm` (integer 80–400, default 175), `voice_binding_version` (nonempty
+string, default `"1"`), `variant_id` (nonempty string, default `"initial"`), plus the
+two Android state fields. Unknown profiles, settings and required features fail.
+The neural profile instead accepts `sample_rate` (44100 only), `num_steps`
+(integer 1–50, default 5), `num_threads` (integer 1–8, default 2), `speed`
+(number 0.5–2.0, default 1.0), `seed` (integer 0–2147483647, default 42),
+`voice_binding_version`, and `variant_id`. It rejects `rate_wpm`; neural `speed`
+is the actual model speed control. Explicit settings are retained in the render
+alongside resolved defaults. Steps, speed, seed, language, speaker, assets,
+runtime bytes and regeneration variant all participate in synthesis identity.
+EN/FR typography normalization replaces curly quotes, apostrophes, ellipses and
+nonbreaking whitespace for native engines, with per-character half-open UTF-8
+reading-block and submitted-engine-text ranges. Diagnostic text stays verbatim.
+Maps describe intended input text, never observed spoken words. macOS speech
+control markup `[[...]]` is rejected.
+
+## Install the neural pack
+
+The host explicitly provisions models and runtime; synthesis performs no network
+access. Fetch the published model archive named in [models/README.md] and a
+supported sherpa runtime. On Apple Silicon, from this independent repository:
+
+```sh
+python3 scripts/fetch-runtime.py --platform mac-arm64 --output .cache/runtime
+tar -xjf .cache/runtime/sherpa-onnx-v2.0.1-osx-arm64-shared-lib.tar.bz2 -C .cache/runtime
+cargo build --release --locked
+target/release/whisperbook-voice install-supertonic3 \
+  --store /host/artifacts --models /host/models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11 \
+  --runtime .cache/runtime/sherpa-onnx-v2.0.1-osx-arm64-shared-lib/lib/libsherpa-onnx-c-api.dylib \
+  --dependency .cache/runtime/sherpa-onnx-v2.0.1-osx-arm64-shared-lib/lib/libonnxruntime.dylib
+target/release/whisperbook-voice supertonic3-pack
+```
+
+Installation verifies every model's known digest and length, publishes the raw
+bytes as content-addressed objects, and writes the trusted host-local
+`STORE/profiles/supertonic3-v1.json`. Its output includes the exact execution
+profile and seven full model references. Those references must be present in
+the immutable voice library and every invocation's grants. Portable artifacts
+never carry runtime or model paths.
+
+For Android arm64, the official `android` archive has
+`libsherpa-onnx-c-api.so` and `libonnxruntime.so`; package both as native
+libraries. No additional C++ library is required by that particular release.
+Cross-compiling Voice also requires an NDK C compiler for the small private
+configuration bridge (`CC_aarch64_linux_android`). The host installs model
+objects from the exact seven-file descriptor and writes this host-only shape:
+
+```json
+{
+  "runtime_version": "2.0.1",
+  "library": "/host/native/libsherpa-onnx-c-api.so",
+  "runtime_files": [
+    {"path":"/host/native/libsherpa-onnx-c-api.so","sha256":"<exact file digest>"},
+    {"path":"/host/native/libonnxruntime.so","sha256":"<exact file digest>"}
+  ]
+}
+```
+
+Runtime files and model objects are verified before use. A bounded verification
+cache avoids repeatedly reading unchanged large files; inode, size, modification
+time and change time invalidate cached hashes on Unix. Every request still needs
+its full-reference grants. A single serialized warm engine is retained per
+process and replaced when runtime, models, store or thread count changes. The
+host can release it explicitly with `wb_voice_release_models()`; process exit
+also reclaims it. Hosts must retain the Voice shared library across calls to
+benefit from this cache. Private temporary filenames satisfy sherpa's `.bin`
+requirement while pointing only to verified granted objects.
+
+The native graph runs synchronously and buffers a whole utterance. Upstream
+does not honor callback cancellation inside the graph. Voice checks limits
+before/after and at callbacks, and suppresses audio publication on failure;
+the host must terminate its isolated worker to enforce a hard deadline or prompt
+cancellation. The adapter caps neural utterances at 4096 UTF-8 bytes. Fixed
+seed is an identity/control input, not a cross-device deterministic-output claim.
+
+## Native model process registration
+
+The host, not an invocation, installs `STORE/profiles/external-native-v1.json`:
+
+```json
+{
+  "executable": "/host/bin/pinned-native-tts",
+  "executable_sha256": "<64 lowercase hex>",
+  "args": ["--threads", "2"],
+  "license": "Verified model and adapter license identifier",
+  "languages": ["en", "fr"],
+  "preset_ids": ["speaker-1"],
+  "model_sha256": ["<granted immutable model object digest>"]
+}
+```
+
+The registration must match exact granted `execution_profile.model_assets` and
+voice-library assets. Arguments cannot contain paths; model files arrive only
+through granted native stdin descriptors. Executable path is excluded from
+content identity; executable digest and path-free configuration are included.
+No request supplies an executable, shell command or ambient model path.
+
+The process receives one host-local JSON object on stdin:
+
+```json
+{"protocol":"whisperbook-native-speech-v1","text":"Bonjour !","language":"fr","preset_id":"speaker-1","sample_rate":22050,"rate_wpm":175,"model_assets":[{"sha256":"...","path":"/host/store/objects/..."}]}
+```
+
+It writes only a mono PCM16 WAV with exactly the requested rate to stdout and
+logs to stderr. The host-local descriptors contain paths; they are never stored
+in portable artifacts. The engine is monitored for cancellation, deadline
+(default 120 s), and bounded output. Registration is an adapter boundary; no
+particular ONNX model is bundled or claimed tested. The protocol test uses a
+compiled synthetic silent fixture, explicitly not speech-quality evidence.
+
+## Identity and timelines
+
+Render settings contain resolved output settings, `engine_state_sha256`, a
+`profile_hash` helper, and `effective_key`. The synthesis projection contains
+operation/version, engine text/language, actual engine/preset/model binding,
+exact execution profile, output settings (excluding helper `profile_hash` and
+`effective_key`), explicit context (currently empty), regeneration variant and
+sorted unique required features. It excludes script/map provenance refs,
+script-local utterance IDs and logical voice IDs. Display or unrelated chapter
+changes therefore preserve reusable effective speech work. Explicit regeneration
+changes identity. Every synthesis attempt still produces a fresh random take ID,
+even when exact audio bytes happen to match.
+
+Current native engines buffer a complete utterance before delivering durable
+200 ms PCM chunks. This is a streaming event interface, not a claim of realtime
+or incremental model inference. Chunks are committed before their event, use
+per-channel sample frames, and concatenate byte-for-byte to the final WAV PCM.
+There is no late trimming, gain or timeline-changing encoding. One request is one
+utterance; batching does not fuse utterances. Export appends explicit script
+pauses and requires matching sample rates; it never silently resamples or picks
+a take. A prior-script take can be reused when its effective speech identity
+matches the frozen export's ordered desired utterance. Optional timing refs must
+bind exact take/audio/render digests and validated text/frame ranges. Timing is
+coarse utterance-boundary information with confidence zero: no speech alignment
+confidence is calibrated or claimed. It is not forced alignment, phoneme accuracy
+or word timing. Opus is unsupported. Nonempty explicit pronunciation intents or
+synthesis context, and any explicit constraints artifact, return typed
+`unsupported`; this adapter never silently ignores those requested semantics.
+Empty pronunciation entries and empty context are accepted. Export additionally
+validates confidence/granularity/method and monotonic UTF-8 text ranges alongside
+monotonic audio intervals.
+
+## Host integration and verification
+
+`execute` exposes cancellation and limits to Rust hosts. `execute_json` handles
+the JSON boundary. `include/whisperbook_voice.h` declares synchronous
+`wb_voice_call(store_path, invocation_json)` returning allocated NDJSON and
+`wb_voice_free`, plus idle `wb_voice_release_models`; Cargo builds rlib, staticlib and cdylib. C ABI uses default
+limits; hosts terminate an isolated worker for hard cancellation. Malformed
+JSON returns typed failure events with original identifiers when recoverable,
+otherwise explicit `invalid-execution` / `invalid-attempt` sentinel IDs.
+
+Protocol tests cover UTF-8 EN/FR maps, rates/ranges, unsupported semantics,
+transitive grants/integrity, no-clobber storage, pinned native-process drift and
+timeouts, cancellation, chunk/WAV parity, fresh take IDs, forged render rejection,
+stale timing, frozen exports, identity reuse and C ABI failures. The explicit
+macOS speech smoke is run separately:
+
+```sh
+VOICE_SMOKE_OUTPUT=/host/review/audio cargo test --locked actual_system_speech_en_fr -- --ignored
+```
+
+The smoke verifies nonempty actual EN/FR PCM, not subjective narration quality.
+macOS voice asset access can be blocked by sandboxing; empty outputs are rejected
+even if `say` returns status zero. No application adoption, publishing, commits
+or pushes occur through this processor.
+
+Actual neural inference is tested separately with explicitly installed assets:
+
+```sh
+VOICE_NEURAL_MODELS=/host/models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11 \
+VOICE_NEURAL_RUNTIME=/host/runtime/libsherpa-onnx-c-api.dylib \
+VOICE_NEURAL_DEPENDENCY=/host/runtime/libonnxruntime.dylib \
+VOICE_SMOKE_OUTPUT=/host/review/audio \
+  cargo test --release --locked actual_supertonic_speech_en_fr -- --ignored
+```
+
+This runs English and French model inference, verifies exact chunk/WAV PCM
+parity, distinct take IDs, warm session reuse, idle release and frozen export,
+and writes two WAVs plus measured JSON. No listening or narration-quality
+judgment is inferred from those checks. Unit tests additionally verify runtime
+drift, runtime inclusion in synthesis identity, setting bounds and that cached
+hash verification never bypasses grants or same-size content mutations.
+
+An optional schema-based CLI runner reads only the normative contracts corpus
+and schema documents (no sibling runtime imports):
+
+```sh
+python -m pip install -r tests/requirements.txt
+python tests/conformance_cli.py /path/to/whisperbook-contracts
+```
+
+It validates capabilities, every emitted event, and every JSON output artifact
+across the authored EN/FR prepare → synthesize → timing → export paths. Android
+publication uses kernel `renameat2(RENAME_NOREPLACE)` because app-data SELinux can
+forbid hard links; unsupported kernels fail safely without replacing objects.
+Wire errors use the normative category enum and preserve the precise internal
+reason as a message prefix.
