@@ -11,7 +11,7 @@
       "model_assets": []
     },
     {
-      "voice_id": "inconnu",
+      "voice_id": "hugo",
       "engine_id": "example-neural",
       "preset_id": "m2",
       "language": "fr",

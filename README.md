@@ -16,8 +16,12 @@ target/debug/whisperbook-voice execute --store /host/artifacts < invocation.json
 Execution accepts one JSON invocation on stdin and flushes NDJSON events on
 stdout; diagnostics go to stderr. The host provides `--store`, outside portable
 requests. `STORE/objects/SHA256` contains exact raw media or RFC 8785 canonical
-JSON. Reads require full-reference input grants, including every transitive
-reference. Writes use synced temporary files and atomic no-clobber publication;
+JSON. Reads require full-reference input grants, and an operation checks only
+the references it dereferences (the Script, its reading_book, voice_assignment,
+voice_library and pronunciations for `voice.prepare`; capability token
+`grants.dereferenced.v1`); a larger grant set, such as the transitive closure,
+is valid, and artifacts the operation never opens (mentions, chapter slices,
+segmentation or attribution) are neither required nor read. Writes use synced temporary files and atomic no-clobber publication;
 existing unequal bytes or symlink objects are rejected.
 
 ## Operations
@@ -32,7 +36,7 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.1.0"`. All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.1.0"`. Every dereferenced artifact must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -212,8 +216,9 @@ monotonic audio intervals.
 
 `execute` exposes cancellation and limits to Rust hosts. `execute_json` handles
 the JSON boundary. `include/whisperbook_voice.h` declares synchronous
-`wb_voice_call(store_path, invocation_json)` returning allocated NDJSON and
-`wb_voice_free`, plus idle `wb_voice_release_models`; Cargo builds rlib, staticlib and cdylib. C ABI uses default
+`wb_voice_call(store_path, invocation_json)` returning allocated NDJSON (or, for
+`{"action":"describe"}`, the capability document as one line; the store path is
+then unused) and `wb_voice_free`, plus idle `wb_voice_release_models`; Cargo builds rlib, staticlib and cdylib. C ABI uses default
 limits; hosts terminate an isolated worker for hard cancellation. Malformed
 JSON returns typed failure events with original identifiers when recoverable,
 otherwise explicit `invalid-execution` / `invalid-attempt` sentinel IDs.

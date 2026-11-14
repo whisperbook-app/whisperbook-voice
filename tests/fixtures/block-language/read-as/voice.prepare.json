@@ -1,0 +1,58 @@
+{
+  "execution_id": "execution-1",
+  "attempt_id": "attempt-1",
+  "request": {
+    "operation_id": "voice.prepare",
+    "operation_version": 1,
+    "payload": {
+      "script": {
+        "schema_id": "whisperbook.script",
+        "schema_version": 2,
+        "sha256": "544fdebed573544a93e70f38a34b7f0c81795ba70e7260cf5e76980323169e1c",
+        "media_type": "application/json",
+        "byte_length": 2568
+      },
+      "utterance_id": "u-s4"
+    },
+    "input_artifacts": [
+      {
+        "schema_id": "whisperbook.script",
+        "schema_version": 2,
+        "sha256": "544fdebed573544a93e70f38a34b7f0c81795ba70e7260cf5e76980323169e1c",
+        "media_type": "application/json",
+        "byte_length": 2568
+      },
+      {
+        "schema_id": "whisperbook.reading_book",
+        "schema_version": 2,
+        "sha256": "027100c88070a11035f8f533e21471e447758cb025b4a0227406ba29b36569e0",
+        "media_type": "application/json",
+        "byte_length": 2097
+      },
+      {
+        "schema_id": "whisperbook.voice_assignment",
+        "schema_version": 1,
+        "sha256": "73001c00b8079392fd01680bf31106cb85971869c803958c1f23898c8a9f832c",
+        "media_type": "application/json",
+        "byte_length": 675
+      },
+      {
+        "schema_id": "whisperbook.voice_library",
+        "schema_version": 1,
+        "sha256": "75943fb295171109a37ba80f16613eab9270352f228a28d9d3b107899bc644a5",
+        "media_type": "application/json",
+        "byte_length": 309
+      }
+    ],
+    "required_features": [
+      "reading.block_language.v1"
+    ],
+    "execution_profile": {
+      "profile_id": "french-only",
+      "adapter_id": "example-voice",
+      "adapter_version": "0.2.0",
+      "model_assets": [],
+      "settings": {}
+    }
+  }
+}

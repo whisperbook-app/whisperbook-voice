@@ -4,35 +4,35 @@
   "reading_book": {
     "schema_id": "whisperbook.reading_book",
     "schema_version": 2,
-    "sha256": "4255ee84017e1ca45b90dd1c72caf4e5d912c08bd93b478fd47d1a009944d52f",
+    "sha256": "027100c88070a11035f8f533e21471e447758cb025b4a0227406ba29b36569e0",
     "media_type": "application/json",
-    "byte_length": 1688
+    "byte_length": 2097
   },
   "segmentation": {
     "schema_id": "whisperbook.segmentation",
     "schema_version": 2,
-    "sha256": "ca96868c7d423042557a1ab91c35fe905388922a838b33ed0a86115978999565",
+    "sha256": "52d9f895d8670b11b065b82adb826b0f76a46921a985d6b38cad0ffe2ddd86f7",
     "media_type": "application/json",
-    "byte_length": 695
+    "byte_length": 777
   },
   "attribution": {
     "schema_id": "whisperbook.attribution",
     "schema_version": 2,
-    "sha256": "10b1a63aec86f3791e432c459b5d4c34bd637f485fa02cd58d3239ef758e2f46",
+    "sha256": "f8da55c511b06af8aa8242696dc5efae8a20fa27d6524ac512da0c1ee7ad6f75",
     "media_type": "application/json",
-    "byte_length": 1477
+    "byte_length": 1619
   },
   "voice_assignment": {
     "schema_id": "whisperbook.voice_assignment",
     "schema_version": 1,
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "sha256": "73001c00b8079392fd01680bf31106cb85971869c803958c1f23898c8a9f832c",
     "media_type": "application/json",
-    "byte_length": 0
+    "byte_length": 675
   },
   "chapter_id": "ch1",
   "utterances": [
     {
-      "utterance_id": "u1",
+      "utterance_id": "u-s1",
       "block_id": "b1",
       "range": {
         "start": 0,
@@ -45,34 +45,34 @@
       "language": "fr"
     },
     {
-      "utterance_id": "u2",
+      "utterance_id": "u-s2",
       "block_id": "b2",
       "range": {
         "start": 0,
-        "end": 25
+        "end": 47
       },
-      "text": "« Good evening, Madam »",
+      "text": "« I am afraid we have missed the last train »",
       "speaker_kind": "candidate",
-      "candidate_id": "c-inconnu",
-      "voice_id": "inconnu",
+      "candidate_id": "c-hugo",
+      "voice_id": "hugo",
       "pause_after_ms": 300,
       "language": "en"
     },
     {
-      "utterance_id": "u3",
+      "utterance_id": "u-s3",
       "block_id": "b2",
       "range": {
-        "start": 25,
-        "end": 43
+        "start": 47,
+        "end": 58
       },
-      "text": ", dit l’inconnu.",
+      "text": ", dit Hugo.",
       "speaker_kind": "narrator",
       "voice_id": "narratrice",
       "pause_after_ms": 300,
       "language": "fr"
     },
     {
-      "utterance_id": "u4",
+      "utterance_id": "u-s4",
       "block_id": "b3",
       "range": {
         "start": 0,
@@ -80,19 +80,58 @@
       },
       "text": "Is this the train to Calais?",
       "speaker_kind": "candidate",
-      "candidate_id": "c-inconnu",
-      "voice_id": "inconnu",
+      "candidate_id": "c-hugo",
+      "voice_id": "hugo",
       "pause_after_ms": 300,
       "language": "en"
     },
     {
-      "utterance_id": "u5",
+      "utterance_id": "u-s5",
       "block_id": "b4",
       "range": {
         "start": 0,
-        "end": 22
+        "end": 26
       },
-      "text": "Elle ne répondit pas.",
+      "text": "Mathilde ne répondit pas.",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 300,
+      "language": "fr"
+    },
+    {
+      "utterance_id": "u-s6a",
+      "block_id": "b5",
+      "range": {
+        "start": 0,
+        "end": 36
+      },
+      "text": "Sur le quai, une affiche annonçait ",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 0,
+      "language": "fr"
+    },
+    {
+      "utterance_id": "u-s6b",
+      "block_id": "b5",
+      "range": {
+        "start": 36,
+        "end": 88
+      },
+      "text": "« The last train to the coast leaves at midnight »",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 0,
+      "language": "en"
+    },
+    {
+      "utterance_id": "u-s6c",
+      "block_id": "b5",
+      "range": {
+        "start": 88,
+        "end": 107
+      },
+      "text": " en lettres rouges.",
       "speaker_kind": "narrator",
       "voice_id": "narratrice",
       "pause_after_ms": 300,

@@ -69,5 +69,8 @@
     ]
   },
   "derivation_key": "b39bfa26999fe365bce9b399b8e8d67bd3c96c5b7f89788b33ac265742e27712",
-  "expected_relation": "different"
+  "expected_relation": "different",
+  "script_utterance": {
+    "language": "en"
+  }
 }

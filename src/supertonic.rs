@@ -457,7 +457,7 @@ pub(super) fn synthesize(
         ));
     }
     let language = s(render, "language")?;
-    if !engine_languages("supertonic3").contains(&language) {
+    if !language_listed(engine_languages("supertonic3"), language) {
         return Err(err(
             "unsupported_language",
             "Supertonic adapter supports exact en/fr language tags",
@@ -468,7 +468,8 @@ pub(super) fn synthesize(
         return Err(err("limit_exceeded", "Supertonic utterance limited to 4096 UTF-8 bytes; host should split longer reading blocks"));
     }
     let text = cstring(text)?;
-    let extra = cstring(&json!({"lang":language,"seed":opts.seed}).to_string())?;
+    let extra =
+        cstring(&json!({"lang":language.to_ascii_lowercase(),"seed":opts.seed}).to_string())?;
     for asset in assets() {
         store.verify(&asset)?;
     }

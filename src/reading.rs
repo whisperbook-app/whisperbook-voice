@@ -426,7 +426,12 @@ pub fn normalize_policy(
             "Reading range exceeds addressable UTF-8 bounds",
         )
     })?;
-    let french = match language.split('-').next() {
+    let french = match language
+        .split('-')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("fr") => true,
         Some("en") => false,
         _ => {

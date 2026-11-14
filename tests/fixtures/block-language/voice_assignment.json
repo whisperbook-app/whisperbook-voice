@@ -1,0 +1,31 @@
+{
+  "schema_id": "whisperbook.voice_assignment",
+  "schema_version": 1,
+  "cast_candidates": {
+    "schema_id": "whisperbook.cast_candidates",
+    "schema_version": 1,
+    "sha256": "21fc38476ce5e385a90d735a284aa688b9d4245c7ac3d1966a9cfa1d8f93e0a6",
+    "media_type": "application/json",
+    "byte_length": 1236
+  },
+  "voice_library": {
+    "schema_id": "whisperbook.voice_library",
+    "schema_version": 1,
+    "sha256": "75943fb295171109a37ba80f16613eab9270352f228a28d9d3b107899bc644a5",
+    "media_type": "application/json",
+    "byte_length": 309
+  },
+  "assignments": [
+    {
+      "speaker_kind": "candidate",
+      "candidate_id": "c-hugo",
+      "voice_id": "hugo"
+    },
+    {
+      "speaker_kind": "candidate",
+      "candidate_id": "c-mathilde",
+      "voice_id": "narratrice"
+    }
+  ],
+  "narrator_voice_id": "narratrice"
+}

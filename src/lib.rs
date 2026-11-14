@@ -24,6 +24,9 @@ pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Feature token: Script version 2 carries one language per utterance and that
 /// language, not the voice-library entry's, becomes the render language.
 pub const BLOCK_LANGUAGE: &str = "reading.block_language.v1";
+/// Capability token (never a required feature): every operation accepts a grant set that
+/// contains its dereferenced set, and checks nothing beyond it.
+pub const GRANTS_DEREFERENCED: &str = "grants.dereferenced.v1";
 const ENGINES: [&str; 6] = [
     "diagnostic",
     "system-say",
@@ -32,8 +35,20 @@ const ENGINES: [&str; 6] = [
     "supertonic3",
     "piper-vits",
 ];
-/// Exact language tags each engine can speak. `describe` derives its advertised
-/// languages from this table and per-utterance language checks read it too.
+/// The engine behind an advertised profile id: the one table `describe` and `engine` share.
+fn profile_engine(profile_id: &str) -> Option<&'static str> {
+    match profile_id {
+        "diagnostic-v1" => Some("diagnostic"),
+        "system-say-v1" => Some("system-say"),
+        "external-native-v1" => Some("external-native"),
+        "android-system-tts-v1" => Some("android-system-tts"),
+        supertonic::PROFILE => Some("supertonic3"),
+        piper::PROFILE => Some("piper-vits"),
+        _ => None,
+    }
+}
+/// Exact language tags each engine can speak. Every profile entry of `describe` lists the
+/// tags of its engine from this table, and the per-utterance language check reads it too.
 pub(crate) fn engine_languages(engine: &str) -> &'static [&'static str] {
     match engine {
         "piper-vits" => &["fr"],
@@ -42,6 +57,26 @@ pub(crate) fn engine_languages(engine: &str) -> &'static [&'static str] {
         }
         _ => &[],
     }
+}
+/// Tags compare exactly and ASCII case-insensitively: no primary-subtag or region fallback.
+pub(crate) fn language_listed<S: AsRef<str>>(languages: &[S], tag: &str) -> bool {
+    languages
+        .iter()
+        .any(|listed| listed.as_ref().eq_ignore_ascii_case(tag))
+}
+/// Operation features an entry honours; `describe` lists them per entry and the request gate
+/// checks them. Only the current adapter version reads block languages; the diagnostic tone
+/// is a feature of the diagnostic profile alone.
+fn entry_features(operation: &str, profile_id: &str, adapter_version: &str) -> Vec<&'static str> {
+    let mut features = vec![];
+    if profile_id == "diagnostic-v1" {
+        features.push("diagnostic.audio");
+    }
+    if operation == "voice.prepare" && adapter_version == VERSION {
+        features.push(BLOCK_LANGUAGE);
+    }
+    features.push(GRANTS_DEREFERENCED);
+    features
 }
 fn advertised_languages() -> Vec<&'static str> {
     let all: BTreeSet<_> = ENGINES
@@ -164,13 +199,12 @@ fn publish_noclobber(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Resu
     }
 }
 
-/// Artifact versions this adapter can read; version 2 exists only for the block-language set.
+/// Artifact versions this adapter reads (and advertises in `input_schema_versions`). Only
+/// artifacts it opens appear; version 2 exists for the block-language pair, the Script and the
+/// reading_book. Anything else it never dereferences, so no version of it is a concern here.
 fn accepted_versions(schema_id: &str) -> &'static [u64] {
     match schema_id {
-        "whisperbook.script"
-        | "whisperbook.reading_book"
-        | "whisperbook.segmentation"
-        | "whisperbook.attribution" => &[1, 2],
+        "whisperbook.script" | "whisperbook.reading_book" => &[1, 2],
         _ => &[1],
     }
 }
@@ -198,17 +232,23 @@ impl Store {
         self.read_verified(r)
     }
     fn object_path(&self, r: &ArtifactRef) -> Result<PathBuf> {
-        if !accepted_versions(&r.schema_id).contains(&u64::from(r.schema_version))
-            || r.sha256.len() != 64
+        // Decided from the reference alone, before any byte is read.
+        if !accepted_versions(&r.schema_id).contains(&u64::from(r.schema_version)) {
+            return Err(err(
+                "unsupported_version",
+                format!(
+                    "Artifact {} version {} is not advertised",
+                    r.schema_id, r.schema_version
+                ),
+            ));
+        }
+        if r.sha256.len() != 64
             || !r
                 .sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(err(
-                "invalid_artifact",
-                "Invalid reference version or digest",
-            ));
+            return Err(err("invalid_artifact", "Invalid reference digest"));
         }
         let path = self.root.join("objects").join(&r.sha256);
         if fs::symlink_metadata(&path)
@@ -257,7 +297,7 @@ impl Store {
                 .as_u64()
                 .is_some_and(|n| allowed.contains(&n) && n == u64::from(r.schema_version))
         {
-            return Err(err("invalid_artifact", "Schema envelope mismatch"));
+            return Err(err("artifact_integrity", "Schema envelope mismatch"));
         }
         if canonical(&v)? != b {
             return Err(err(
@@ -321,43 +361,70 @@ impl Store {
             &canonical(v)?,
         )
     }
-    fn verify_tree(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<()> {
-        if !seen.insert(r.clone()) {
-            return Ok(());
-        }
-        self.verify(r)?;
-        if r.media_type == "application/json" {
-            let v = self.read_json(r)?;
-            for dep in refs(&v)? {
-                self.verify_tree(&dep, seen)?;
-            }
-        }
-        Ok(())
-    }
 }
-fn refs(v: &Value) -> Result<Vec<ArtifactRef>> {
-    let mut out = vec![];
-    match v {
-        Value::Object(m) => {
-            if m.contains_key("sha256") && m.contains_key("byte_length") {
-                out.push(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| err("invalid_artifact", e.to_string()))?,
-                );
-            } else {
-                for x in m.values() {
-                    out.extend(refs(x)?);
+/// References nested in a granted artifact that this operation does not open are neither
+/// granted nor checked: only the dereferenced set of docs/payloads.md is.
+fn verify_script_set(store: &Store, script: &Value) -> Result<()> {
+    let script_value = typed(store, script, "script")?;
+    typed(store, &script_value["reading_book"], "reading_book")?;
+    let assignment = typed(store, &script_value["voice_assignment"], "voice_assignment")?;
+    typed(store, &assignment["voice_library"], "voice_library")?;
+    if let Some(pronunciations) = script_value.get("pronunciations") {
+        typed(store, pronunciations, "pronunciation_intents")?;
+    }
+    Ok(())
+}
+fn verify_dereferenced(store: &Store, req: &Request) -> Result<()> {
+    let p = &req.payload;
+    for asset in &req.execution_profile.model_assets {
+        store.verify(asset)?;
+    }
+    // A malformed payload is reported by the operation's own shape check, not here.
+    let field = |key: &str| p.get(key).filter(|v| !v.is_null());
+    match req.operation_id.as_str() {
+        "voice.suggest" => {
+            for key in ["cast_candidates", "voice_library"] {
+                if let Some(r) = field(key) {
+                    typed(store, r, key)?;
                 }
             }
         }
-        Value::Array(a) => {
-            for x in a {
-                out.extend(refs(x)?);
+        "voice.prepare" => {
+            if let Some(script) = field("script") {
+                verify_script_set(store, script)?;
+            }
+        }
+        "voice.synthesize" => {
+            if let Some(r) = field("render_request") {
+                let render = typed(store, r, "render_request")?;
+                verify_script_set(store, &render["script"])?;
+            }
+        }
+        "voice.timing" => {
+            if let Some(t) = field("take") {
+                let take = typed(store, t, "take")?;
+                store.verify(&reference(&take["audio"])?)?;
+            }
+            if let Some(r) = field("render_request") {
+                typed(store, r, "render_request")?;
+            }
+        }
+        "voice.export" => {
+            if let Some(script) = field("script") {
+                verify_script_set(store, script)?;
+            }
+            for t in p["takes"].as_array().into_iter().flatten() {
+                let take = typed(store, t, "take")?;
+                store.verify(&reference(&take["audio"])?)?;
+                typed(store, &take["render_request"], "render_request")?;
+            }
+            for t in p["timings"].as_array().into_iter().flatten() {
+                typed(store, t, "timing")?;
             }
         }
         _ => {}
     }
-    Ok(out)
+    Ok(())
 }
 fn s<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -420,10 +487,32 @@ impl Limits {
     }
 }
 
+/// Artifact schemas an operation dereferences besides its payload (see the contract's
+/// dereferenced set); advertised with their accepted versions as `input_schema_versions`.
+fn input_schemas(operation: &str) -> Vec<&'static str> {
+    const SCRIPT_SET: [&str; 5] = [
+        "script",
+        "reading_book",
+        "voice_assignment",
+        "voice_library",
+        "pronunciation_intents",
+    ];
+    match operation {
+        "voice.suggest" => vec!["cast_candidates", "voice_library"],
+        "voice.prepare" => SCRIPT_SET.to_vec(),
+        "voice.synthesize" => [&["render_request"][..], &SCRIPT_SET].concat(),
+        "voice.timing" => vec!["take", "render_request", "audio_bytes"],
+        _ => [
+            &["take", "timing", "render_request", "audio_bytes"][..],
+            &SCRIPT_SET,
+        ]
+        .concat(),
+    }
+}
 pub fn describe() -> Value {
     let profile = |id: &str| json!({"profile_id":id,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":[],"settings":{}});
-    let operations=[("voice.suggest",vec!["cast_candidates","voice_library"],vec!["voice_assignment"]),("voice.prepare",vec!["script"],vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["render_request"],vec!["take","audio_bytes"]),("voice.timing",vec!["take","render_request"],vec!["timing"]),("voice.export",vec!["script","take","timing"],vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,inputs,outputs)|{
-  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":if name=="script"&&(id=="voice.prepare"||id=="voice.export"){json!([1,2])}else{json!([1])}});
+    let operations=[("voice.suggest",vec!["voice_assignment"]),("voice.prepare",vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["take","audio_bytes"]),("voice.timing",vec!["timing"]),("voice.export",vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,outputs)|{
+  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":accepted_versions(&format!("whisperbook.{name}"))});
   let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE});
   let mut profiles=vec![neural,profile("diagnostic-v1")];if cfg!(target_os="macos"){profiles.push(profile("system-say-v1"));}profiles.push(profile("external-native-v1"));
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
@@ -431,7 +520,10 @@ pub fn describe() -> Value {
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
   // Each accepted non-default reading policy is its own exact profile; the default entries above are unchanged.
   let variants=profiles.iter().filter(|p|p["settings"].get("text_normalization").is_some()).flat_map(|p|reading::POLICIES.iter().skip(1).map(|policy|{let mut p=p.clone();p["settings"]["text_normalization"]=json!(policy);p}).collect::<Vec<_>>()).collect::<Vec<_>>();profiles.extend(variants);
-  json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":if id=="voice.prepare"{json!(["diagnostic.audio",BLOCK_LANGUAGE])}else{json!(["diagnostic.audio"])},"languages":advertised_languages(),"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
+  // Capability-only claims of each entry: the languages its engine speaks and the features it honours.
+  for p in &mut profiles{let profile_id=p["profile_id"].as_str().unwrap().to_owned();let version=p["adapter_version"].as_str().unwrap().to_owned();p["languages"]=json!(profile_engine(&profile_id).map(engine_languages).unwrap_or(&[]));p["features"]=json!(entry_features(id,&profile_id,&version));}
+  let features=if id=="voice.prepare"{json!(["diagnostic.audio",BLOCK_LANGUAGE,GRANTS_DEREFERENCED])}else{json!(["diagnostic.audio",GRANTS_DEREFERENCED])};
+  json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":input_schemas(id).into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":features,"languages":advertised_languages(),"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
     json!({"wire_version":"1.2.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
 }
@@ -554,19 +646,16 @@ fn reading_enabled(p: &ExecutionProfile) -> Result<Option<&'static str>> {
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
-    match p.profile_id.as_str() {
-        "diagnostic-v1" => Ok("diagnostic"),
-        "system-say-v1" => {
-            if !cfg!(target_os = "macos") {
-                return Err(err("unsupported_profile", "system-say requires macOS"));
-            }
-            Ok("system-say")
+    let engine = profile_engine(p.profile_id.as_str())
+        .ok_or_else(|| err("unsupported_profile", "Unknown execution profile"))?;
+    match engine {
+        "system-say" if !cfg!(target_os = "macos") => {
+            Err(err("unsupported_profile", "system-say requires macOS"))
         }
-        "external-native-v1" => Ok("external-native"),
-        supertonic::PROFILE => Ok("supertonic3"),
-        piper::PROFILE if p.adapter_version == VERSION => Ok("piper-vits"),
-        "android-system-tts-v1" => Ok("android-system-tts"),
-        _ => Err(err("unsupported_profile", "Unknown execution profile")),
+        "piper-vits" if p.adapter_version != VERSION => {
+            Err(err("unsupported_profile", "Unknown execution profile"))
+        }
+        _ => Ok(engine),
     }
 }
 fn executable_digest(path: &Path) -> Result<String> {
@@ -786,19 +875,26 @@ fn find_voice(store: &Store, script: &Value, u: &Value) -> Result<Value> {
         .cloned()
         .ok_or_else(|| err("unsupported_voice", "Voice missing from immutable library"))
 }
-/// Whether this engine and voice may speak `language`. Single-language voices
-/// (Piper, system voices) only speak their own tag; the voice-library language
-/// describes the voice, not the text, so multilingual engines ignore it.
+/// Whether this engine and voice may speak `language`. Tags match the engine's advertised
+/// languages exactly and ASCII case-insensitively, with no prefix or region fallback.
+/// Single-language voices (Piper, system voices) only speak their own tag; the voice-library
+/// language describes the voice, not the text, so multilingual engines ignore it.
 fn language_supported(store: &Store, engine: &str, voice: &Value, language: &str) -> Result<()> {
     let primary = |l: &str| l.split('-').next().unwrap_or("").to_owned();
-    let mut ok = engine_languages(engine).contains(&language);
+    let mut ok = language_listed(engine_languages(engine), language);
     match engine {
-        "piper-vits" => ok &= s(voice, "language")? == language,
+        "piper-vits" => ok &= s(voice, "language")?.eq_ignore_ascii_case(language),
         "system-say" | "android-system-tts" => {
-            ok &= primary(s(voice, "language")?) == primary(language)
+            ok &= primary(s(voice, "language")?).eq_ignore_ascii_case(&primary(language))
         }
         "external-native" => {
-            ok &= a(&external_config(store)?, "languages")?.contains(&json!(language))
+            ok &= language_listed(
+                &a(&external_config(store)?, "languages")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>(),
+                language,
+            )
         }
         _ => {}
     }
@@ -807,7 +903,7 @@ fn language_supported(store: &Store, engine: &str, voice: &Value, language: &str
     } else {
         Err(err(
             "unsupported_language",
-            format!("Engine or voice is not advertised for utterance language {language}"),
+            format!("Engine or voice is not advertised for render language {language}"),
         ))
     }
 }
@@ -867,26 +963,40 @@ fn prepare(
                 "Utterance is absent from frozen script",
             )
         })?;
-    // Script version 2: the utterance language decides support before the text
-    // is read; there is no fallback to the voice's language.
+    // Script version 2: the render language is `read_as` when present, else the utterance
+    // `language` (the language of its text). It decides support before the text is read;
+    // there is no fallback to the voice's language or to another language.
     let per_utterance = script["schema_version"] == 2;
     let utterance_language = if per_utterance {
-        let language = u["language"]
-            .as_str()
-            .filter(|l| !l.is_empty())
-            .ok_or_else(|| {
-                err(
-                    "invalid_request",
-                    "Script version 2 requires a nonempty utterance language",
-                )
-            })?;
+        let nonempty = |key: &str| -> Result<Option<&str>> {
+            match u.get(key) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_str()
+                    .filter(|l| !l.is_empty())
+                    .map(Some)
+                    .ok_or_else(|| {
+                        err(
+                            "invalid_request",
+                            format!("Script version 2 utterance {key} must be a nonempty string"),
+                        )
+                    }),
+            }
+        };
+        let text_language = nonempty("language")?.ok_or_else(|| {
+            err(
+                "invalid_request",
+                "Script version 2 requires a nonempty utterance language",
+            )
+        })?;
+        let render_language = nonempty("read_as")?.unwrap_or(text_language);
         language_supported(
             store,
             engine(profile)?,
             &find_voice(store, &script, u)?,
-            language,
+            render_language,
         )?;
-        Some(language)
+        Some(render_language)
     } else {
         None
     };
@@ -954,7 +1064,7 @@ fn prepare(
     let hash = profile_hash(store, profile)?;
     if e == "supertonic3" {
         supertonic::validate_assets(profile)?;
-        if !engine_languages(e).contains(&language) {
+        if !language_listed(engine_languages(e), language) {
             return Err(err(
                 "unsupported_language",
                 "Supertonic supports exact en/fr tags",
@@ -985,7 +1095,7 @@ fn prepare(
     }
     if e == "piper-vits" {
         piper::validate_assets(profile)?;
-        if language != "fr"
+        if !language_listed(engine_languages(e), language)
             || !piper::pack()["voices"]
                 .as_array()
                 .unwrap()
@@ -1679,6 +1789,16 @@ pub fn execute(
     };
     let req = &invocation.request;
     let run = || -> Result<(Store, Vec<ArtifactRef>)> {
+        // The request schema comes first: a version-2 Script is only valid with its token.
+        if req.operation_id == "voice.prepare"
+            && req.payload["script"]["schema_version"] == 2
+            && !req.required_features.iter().any(|f| f == BLOCK_LANGUAGE)
+        {
+            return Err(err(
+                "invalid_request",
+                "Script version 2 requires reading.block_language.v1",
+            ));
+        }
         if req.operation_version != 1 {
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
@@ -1691,36 +1811,28 @@ pub fn execute(
                 "Adapter identity/version mismatch",
             ));
         }
+        // A required feature must be honoured by the request's own profile entry; the
+        // dereferenced-grants token is a capability only and is never required.
         let accepted = |f: &str| {
-            (f == "diagnostic.audio" && req.execution_profile.profile_id == "diagnostic-v1")
-                || (f == BLOCK_LANGUAGE && req.operation_id == "voice.prepare")
+            f != GRANTS_DEREFERENCED
+                && entry_features(
+                    &req.operation_id,
+                    &req.execution_profile.profile_id,
+                    &req.execution_profile.adapter_version,
+                )
+                .contains(&f)
         };
         if req.required_features.iter().any(|f| !accepted(f)) {
             return Err(err(
                 "unsupported_feature",
-                "No required optional semantics negotiated in v1",
-            ));
-        }
-        if req.operation_id == "voice.prepare"
-            && req.payload["script"]["schema_version"] == 2
-            && !req.required_features.iter().any(|f| f == BLOCK_LANGUAGE)
-        {
-            return Err(err(
-                "unsupported_feature",
-                "Script version 2 requires reading.block_language.v1",
+                "Required feature is not honoured by this operation and profile entry",
             ));
         }
         settings(&req.execution_profile)?;
         engine(&req.execution_profile)?;
         limits.check()?;
         let store = Store::new(root, req.input_artifacts.clone())?;
-        let mut seen = HashSet::new();
-        for r in refs(&req.payload)?
-            .into_iter()
-            .chain(req.execution_profile.model_assets.clone())
-        {
-            store.verify_tree(&r, &mut seen)?;
-        }
+        verify_dereferenced(&store, req)?;
         event(
             json!({"type":"progress","done":0,"total":1,"message":"Validated explicit artifact grants"}),
         );
@@ -1859,6 +1971,9 @@ pub fn execute_json(
 
 /// Execute through the portable C interface. Both inputs must be valid NUL-terminated UTF-8.
 /// Returned NDJSON is allocated by this library and must be released with wb_voice_free.
+/// An invocation that is a JSON object whose `action` is `"describe"` is answered with the
+/// capability document of [`describe`] as one line of JSON; `store_path` may then be null
+/// and is not used. Anything else is executed as an Invocation.
 /// # Safety
 /// Pointers must remain valid for this call; store_path must identify host-authorized storage.
 #[no_mangle]
@@ -1867,13 +1982,19 @@ pub unsafe extern "C" fn wb_voice_call(
     invocation_json: *const std::ffi::c_char,
 ) -> *mut std::ffi::c_char {
     let result = std::panic::catch_unwind(|| {
-        if store_path.is_null() || invocation_json.is_null() {
+        if invocation_json.is_null() {
+            return Err("null input".to_string());
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        if serde_json::from_str::<Value>(text).is_ok_and(|v| v["action"] == "describe") {
+            return Ok(format!("{}\n", describe()));
+        }
+        if store_path.is_null() {
             return Err("null input".to_string());
         }
         let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
             .to_str()
             .map_err(|e| e.to_string())?;
         let mut output = String::new();
@@ -1935,6 +2056,77 @@ mod audio_quality_tests {
             language_supported(&store, "system-say", &json!({"language":"fr-FR"}), "fr").is_ok()
         );
         assert!(language_supported(&store, "system-say", &voice, "en").is_err());
+    }
+    #[test]
+    fn contract_capability_profile_vectors_hold_for_the_tag_matcher() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/capability-profiles.json"))
+                .unwrap();
+        for case in vectors["tag_cases"].as_array().unwrap() {
+            let advertised: Vec<&str> = case["advertised"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap())
+                .collect();
+            let matched = language_listed(&advertised, case["requested"].as_str().unwrap());
+            assert_eq!(matched, case["expected"] == "match", "{}", case["id"]);
+        }
+        // Entry resolution: the identical execution_profile tuple, its languages else the operation's.
+        let operation = &vectors["capabilities"]["operations"][0];
+        for case in vectors["cases"].as_array().unwrap() {
+            let entry = operation["profiles"].as_array().unwrap().iter().find(|e| {
+                [
+                    "profile_id",
+                    "adapter_id",
+                    "adapter_version",
+                    "model_assets",
+                    "settings",
+                ]
+                .iter()
+                .all(|k| e[*k] == case["profile"][*k])
+            });
+            // No entry with that exact tuple: nothing is advertised, so the request is unsupported.
+            let Some(entry) = entry else {
+                assert_eq!(case["expected"], "unsupported", "{}", case["id"]);
+                continue;
+            };
+            if let Some(language) = case["language"].as_str() {
+                let languages = entry.get("languages").unwrap_or(&operation["languages"]);
+                let languages: Vec<&str> = languages
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| l.as_str().unwrap())
+                    .collect();
+                let accepted = language_listed(&languages, language);
+                assert_eq!(accepted, case["expected"] == "accept", "{}", case["id"]);
+            }
+        }
+    }
+    #[test]
+    fn describe_entries_and_the_engine_check_share_one_language_table() {
+        let d = describe();
+        for op in d["operations"].as_array().unwrap() {
+            for p in op["profiles"].as_array().unwrap() {
+                let engine = profile_engine(p["profile_id"].as_str().unwrap()).unwrap();
+                assert_eq!(p["languages"], json!(engine_languages(engine)));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), vec![]).unwrap();
+        for engine in ["supertonic3", "diagnostic", "piper-vits"] {
+            for tag in [
+                "en", "EN", "fr", "Fr", "de", "fr-FR", "en-GB", "zh-Hant", "",
+            ] {
+                let voice = json!({"language":tag});
+                assert_eq!(
+                    language_supported(&store, engine, &voice, tag).is_ok(),
+                    language_listed(engine_languages(engine), tag),
+                    "{engine} {tag}"
+                );
+            }
+        }
     }
     #[test]
     fn duration_screen_flags_run_ons_and_dropped_words_but_not_short_lines() {

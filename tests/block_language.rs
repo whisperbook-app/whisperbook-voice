@@ -1,17 +1,24 @@
 //! `reading.block_language.v1`: Script version 2 carries one language per utterance and
 //! voice.prepare copies it to the render request. Fixtures under tests/fixtures are copies of
-//! the contract's examples/block-language files; placeholder (all-zero) references are replaced
-//! by real stub artifacts so the closure can be verified.
+//! the contract's examples/block-language files. Only the artifacts voice.prepare dereferences
+//! (script, reading_book, voice_assignment, voice_library) exist in the stores below: the
+//! segmentation, attribution, cast_candidates and raw_book references inside them stay absent,
+//! which must not matter.
 use serde_json::{json, Value};
 use std::{io::Write, path::Path, process::Stdio};
 use whisperbook_voice::*;
 
 const FEATURE: &str = "reading.block_language.v1";
+const GRANTS: &str = "grants.dereferenced.v1";
 const SCRIPT: &str = include_str!("fixtures/block-language/script.json");
 const READING: &str = include_str!("fixtures/block-language/reading_book.json");
 const LIBRARY: &str = include_str!("fixtures/block-language/voice_library.json");
+const ASSIGNMENT: &str = include_str!("fixtures/block-language/voice_assignment.json");
 const REQUEST: &str = include_str!("fixtures/block-language/voice.prepare.json");
+const READ_AS_SCRIPT: &str = include_str!("fixtures/block-language/read-as/script.json");
 const KEY_CASE: &str = include_str!("fixtures/utterance-language-change.json");
+const READ_AS_KEY_CASE: &str = include_str!("fixtures/text-language-retag-read-as.json");
+const BASELINE_KEY_CASE: &str = include_str!("fixtures/baseline.json");
 
 struct World {
     dir: tempfile::TempDir,
@@ -38,6 +45,15 @@ impl World {
         preset: &str,
         edit: impl FnOnce(&mut Value, &mut Value),
     ) -> Self {
+        Self::from_script(SCRIPT, engine, profile_id, preset, edit)
+    }
+    fn from_script(
+        script: &str,
+        engine: &str,
+        profile_id: &str,
+        preset: &str,
+        edit: impl FnOnce(&mut Value, &mut Value),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path(), vec![]).unwrap();
         let mut grants = vec![];
@@ -46,30 +62,20 @@ impl World {
             grants.push(r.clone());
             r
         };
-        let raw = put(&json!({"schema_id":"whisperbook.raw_book","schema_version":1}));
-        let segmentation = put(&json!({"schema_id":"whisperbook.segmentation","schema_version":2}));
-        let attribution = put(&json!({"schema_id":"whisperbook.attribution","schema_version":2}));
-        let mut reading: Value = serde_json::from_str(READING).unwrap();
-        reading["raw_book"] = json!(raw);
-        let reading = put(&reading);
+        let reading = put(&serde_json::from_str::<Value>(READING).unwrap());
         let mut library: Value = serde_json::from_str(LIBRARY).unwrap();
         for voice in library["voices"].as_array_mut().unwrap() {
             voice["engine_id"] = json!(engine);
             voice["preset_id"] = json!(preset);
             voice["license"] = json!("synthetic test fixture");
         }
-        let mut script: Value = serde_json::from_str(SCRIPT).unwrap();
+        let mut script: Value = serde_json::from_str(script).unwrap();
         edit(&mut script, &mut library);
         let library = put(&library);
-        let cast = put(
-            &json!({"schema_id":"whisperbook.cast_candidates","schema_version":1,"mention_sets":[],"candidates":[]}),
-        );
-        let assignment = put(
-            &json!({"schema_id":"whisperbook.voice_assignment","schema_version":1,"voice_library":library,"cast_candidates":cast,"assignments":[],"narrator_voice_id":"narratrice"}),
-        );
+        let mut assignment: Value = serde_json::from_str(ASSIGNMENT).unwrap();
+        assignment["voice_library"] = json!(library);
+        let assignment = put(&assignment);
         script["reading_book"] = json!(reading);
-        script["segmentation"] = json!(segmentation);
-        script["attribution"] = json!(attribution);
         script["voice_assignment"] = json!(assignment);
         let script = put(&script);
         Self {
@@ -154,14 +160,32 @@ fn describe_advertises_the_feature_and_exact_versions() {
         let id = op["operation_id"].as_str().unwrap();
         let features = op["features"].as_array().unwrap();
         assert_eq!(features.contains(&json!(FEATURE)), id == "voice.prepare");
+        assert!(features.contains(&json!(GRANTS)), "{id}");
         assert_eq!(op["languages"], json!(["en", "fr"]));
         let script = op["input_schema_versions"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["schema_id"] == "whisperbook.script");
-        if id == "voice.prepare" || id == "voice.export" {
-            assert_eq!(script.unwrap()["versions"], json!([1, 2]));
+        if id != "voice.suggest" && id != "voice.timing" {
+            assert_eq!(script.unwrap()["versions"], json!([1, 2]), "{id}");
+        }
+        // Everything dereferenced is advertised: voice.prepare reads the reading_book too.
+        let inputs: Vec<_> = op["input_schema_versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["schema_id"].as_str().unwrap())
+            .collect();
+        if id == "voice.prepare" {
+            for needed in [
+                "script",
+                "reading_book",
+                "voice_assignment",
+                "voice_library",
+            ] {
+                assert!(inputs.contains(&format!("whisperbook.{needed}").as_str()));
+            }
         }
         if id == "voice.prepare" {
             for out in op["output_schema_versions"].as_array().unwrap() {
@@ -184,13 +208,13 @@ fn contract_example_request_prepares_with_the_utterance_language() {
     assert_eq!(render["schema_version"], 1);
     assert_eq!(render["script"], json!(w.script));
     assert_eq!(render["script"]["schema_version"], 2);
-    assert_eq!(render["utterance_id"], "u4");
-    assert_eq!(render["voice_id"], "inconnu");
+    assert_eq!(render["utterance_id"], "u-s4");
+    assert_eq!(render["voice_id"], "hugo");
     assert_eq!(render["engine_text"], "Is this the train to Calais?");
-    // The library entry for "inconnu" says fr; the utterance says en and wins.
+    // The library entry for "hugo" says fr; the utterance says en and wins (no read_as).
     assert_eq!(render["language"], "en");
     assert!(render.get("context").is_none());
-    assert_eq!(w.get(&map)["utterance_id"], "u4");
+    assert_eq!(w.get(&map)["utterance_id"], "u-s4");
     let keys: std::collections::BTreeSet<_> = render
         .as_object()
         .unwrap()
@@ -219,8 +243,8 @@ fn contract_example_request_prepares_with_the_utterance_language() {
 #[test]
 fn two_utterances_two_languages_one_multilingual_voice() {
     let mut w = World::diagnostic();
-    let (fr, _) = w.prepare("u1");
-    let (en, _) = w.prepare("u2");
+    let (fr, _) = w.prepare("u-s1");
+    let (en, _) = w.prepare("u-s2");
     let (fr, en) = (w.get(&fr), w.get(&en));
     // Both utterances use different voices of the same engine whose library language is fr.
     assert_eq!(
@@ -229,8 +253,8 @@ fn two_utterances_two_languages_one_multilingual_voice() {
     );
     assert_eq!(fr["engine_id"], en["engine_id"]);
     // Same voice, different utterance languages.
-    let (u3, _) = w.prepare("u3");
-    let (u4, _) = w.prepare("u4");
+    let (u3, _) = w.prepare("u-s3");
+    let (u4, _) = w.prepare("u-s4");
     assert_eq!(w.get(&u3)["voice_id"], "narratrice");
     assert_eq!(w.get(&u3)["language"], "fr");
     assert_eq!(w.get(&u4)["language"], "en");
@@ -242,7 +266,7 @@ fn retagging_only_the_language_changes_the_synthesis_key() {
         let mut w = World::new("diagnostic", "diagnostic-v1", "440hz", |script, _| {
             script["utterances"][3]["language"] = json!(language)
         });
-        let (render, _) = w.prepare("u4");
+        let (render, _) = w.prepare("u-s4");
         let render = w.get(&render);
         (
             render["settings"]["effective_key"].clone(),
@@ -255,23 +279,87 @@ fn retagging_only_the_language_changes_the_synthesis_key() {
     assert_ne!(en, fr);
 }
 
-#[test]
-fn conformance_case_utterance_language_change() {
-    let case: Value = serde_json::from_str(KEY_CASE).unwrap();
+/// Contract derivation-key case: the projection and key must reproduce, and the render
+/// language the case implies from its Script utterance must be the one it keys.
+fn key_case(source: &str) -> (Value, String) {
+    let case: Value = serde_json::from_str(source).unwrap();
     let profile: ExecutionProfile =
         serde_json::from_value(case["execution_profile"].clone()).unwrap();
     let features: Vec<String> = serde_json::from_value(case["required_features"].clone()).unwrap();
     let projection =
         synthesis_projection(&case["render_request_content"], &profile, &features).unwrap();
-    assert_eq!(projection, case["projection"]);
-    assert_eq!(
-        sha(&canonical(&projection).unwrap()),
-        case["derivation_key"]
+    assert_eq!(projection, case["projection"], "{}", case["id"]);
+    let key = sha(&canonical(&projection).unwrap());
+    assert_eq!(key, case["derivation_key"], "{}", case["id"]);
+    if let Some(utterance) = case.get("script_utterance") {
+        let render = utterance.get("read_as").unwrap_or(&utterance["language"]);
+        assert_eq!(*render, case["render_request_content"]["language"]);
+    }
+    (case, key)
+}
+
+#[test]
+fn conformance_case_utterance_language_change() {
+    let (case, key) = key_case(KEY_CASE);
+    let (_, baseline) = key_case(BASELINE_KEY_CASE);
+    assert_ne!(
+        key, baseline,
+        "no read_as: the text language is the render language"
     );
+    let profile: ExecutionProfile =
+        serde_json::from_value(case["execution_profile"].clone()).unwrap();
+    let features: Vec<String> = serde_json::from_value(case["required_features"].clone()).unwrap();
     let mut other = case["render_request_content"].clone();
     other["language"] = json!("fr");
     let other = synthesis_projection(&other, &profile, &features).unwrap();
     assert_ne!(sha(&canonical(&other).unwrap()), case["derivation_key"]);
+}
+
+#[test]
+fn conformance_case_text_language_retag_read_as_keeps_the_key() {
+    // The text is retagged en, read_as pins the render language fr: the key is the baseline's.
+    let (case, key) = key_case(READ_AS_KEY_CASE);
+    let (_, baseline) = key_case(BASELINE_KEY_CASE);
+    assert_eq!(case["expected_relation"], "same");
+    assert_eq!(
+        case["script_utterance"],
+        json!({"language":"en","read_as":"fr"})
+    );
+    assert_eq!(key, baseline);
+}
+
+#[test]
+fn retagging_the_text_language_under_read_as_leaves_the_prepared_key_alone() {
+    // End to end through voice.prepare on the contract's read-as Script: u-s4 is English
+    // text read as French. Retag its text language and the effective key does not move; drop
+    // read_as and the render language (and so the key) becomes the text language.
+    let key = |edit: fn(&mut Value)| {
+        let mut w = World::from_script(
+            READ_AS_SCRIPT,
+            "diagnostic",
+            "diagnostic-v1",
+            "440hz",
+            |script, _| edit(&mut script["utterances"][3]),
+        );
+        let (render, _) = w.prepare("u-s4");
+        let render = w.get(&render);
+        (
+            render["language"].clone(),
+            render["settings"]["effective_key"].clone(),
+        )
+    };
+    let (language, original) = key(|u| assert_eq!(u["read_as"], "fr"));
+    assert_eq!(language, "fr");
+    let (_, retagged) = key(|u| u["language"] = json!("fr"));
+    assert_eq!(
+        retagged, original,
+        "text tag en -> fr, render language fr either way"
+    );
+    let (language, without) = key(|u| {
+        u.as_object_mut().unwrap().remove("read_as");
+    });
+    assert_eq!(language, "en");
+    assert_ne!(without, original);
 }
 
 /// A host-registered single-language native engine: only French is advertised.
@@ -291,12 +379,12 @@ fn french_only_native() -> World {
 #[test]
 fn single_language_voice_is_unsupported_for_a_foreign_utterance() {
     let mut w = french_only_native();
-    let (render, _) = w.prepare("u1");
+    let (render, _) = w.prepare("u-s1");
     assert_eq!(w.get(&render)["language"], "fr");
     let before = w.objects();
     let (result, events) = w.run(
         "voice.prepare",
-        json!({"script":w.script,"utterance_id":"u4"}),
+        json!({"script":w.script,"utterance_id":"u-s4"}),
         &[FEATURE],
     );
     let error = result.unwrap_err();
@@ -317,14 +405,14 @@ fn single_language_voice_is_unsupported_for_a_foreign_utterance() {
 
 #[test]
 fn a_foreign_language_tag_is_not_matched_loosely() {
-    for language in ["de", "en-GB", "EN", ""] {
+    for language in ["de", "en-GB", "en-", " en", "e", ""] {
         let mut w = World::new("diagnostic", "diagnostic-v1", "440hz", |script, _| {
             script["utterances"][3]["language"] = json!(language)
         });
         let before = w.objects();
         let (result, events) = w.run(
             "voice.prepare",
-            json!({"script":w.script,"utterance_id":"u4"}),
+            json!({"script":w.script,"utterance_id":"u-s4"}),
             &[FEATURE],
         );
         let code = result.unwrap_err().code;
@@ -338,18 +426,53 @@ fn a_foreign_language_tag_is_not_matched_loosely() {
 }
 
 #[test]
-fn script_v2_without_the_feature_is_unsupported() {
+fn script_v2_without_the_feature_is_invalid_input() {
     let mut w = World::diagnostic();
+    let before = w.objects();
     let (result, events) = w.run(
         "voice.prepare",
-        json!({"script":w.script,"utterance_id":"u1"}),
+        json!({"script":w.script,"utterance_id":"u-s1"}),
         &[],
+    );
+    assert_eq!(result.unwrap_err().code, "invalid_request");
+    assert_eq!(events.last().unwrap()["type"], "failed");
+    assert_eq!(events.last().unwrap()["error"]["code"], "invalid_input");
+    assert_eq!(w.objects(), before);
+    // The schema is checked first: even a request that also lacks everything else.
+    let (result, events) = w.run(
+        "voice.prepare",
+        json!({"script":w.script,"utterance_id":"u-s1"}),
+        &["no.such.feature"],
+    );
+    assert!(result.is_err());
+    assert_eq!(events.last().unwrap()["error"]["code"], "invalid_input");
+    // Only voice.prepare advertises the token: elsewhere it is an unsupported feature.
+    let (result, events) = w.run("voice.timing", json!({}), &[FEATURE]);
+    assert_eq!(result.unwrap_err().code, "unsupported_feature");
+    assert_eq!(events.last().unwrap()["error"]["code"], "unsupported");
+    // The grants token is a capability, never a required feature.
+    let (result, events) = w.run(
+        "voice.prepare",
+        json!({"script":w.script,"utterance_id":"u-s1"}),
+        &[FEATURE, GRANTS],
     );
     assert_eq!(result.unwrap_err().code, "unsupported_feature");
     assert_eq!(events.last().unwrap()["error"]["code"], "unsupported");
-    // Only voice.prepare advertises the token.
-    let (result, _) = w.run("voice.timing", json!({}), &[FEATURE]);
-    assert_eq!(result.unwrap_err().code, "unsupported_feature");
+}
+
+#[test]
+fn a_prior_version_entry_does_not_honour_the_block_language_feature() {
+    for version in [LEGACY_VERSION, TYPOGRAPHY_VERSION] {
+        let mut w = World::diagnostic();
+        w.profile.adapter_version = version.into();
+        let (result, events) = w.run(
+            "voice.prepare",
+            json!({"script":w.script,"utterance_id":"u-s1"}),
+            &[FEATURE],
+        );
+        assert_eq!(result.unwrap_err().code, "unsupported_feature", "{version}");
+        assert_eq!(events.last().unwrap()["error"]["code"], "unsupported");
+    }
 }
 
 #[test]
@@ -362,7 +485,7 @@ fn script_v2_utterance_without_language_is_invalid() {
     });
     let (result, _) = w.run(
         "voice.prepare",
-        json!({"script":w.script,"utterance_id":"u1"}),
+        json!({"script":w.script,"utterance_id":"u-s1"}),
         &[FEATURE],
     );
     assert_eq!(result.unwrap_err().code, "invalid_request");
@@ -372,7 +495,9 @@ fn script_v2_utterance_without_language_is_invalid() {
 fn v2_render_synthesizes_and_exports_with_its_language() {
     let mut w = World::diagnostic();
     let mut takes = vec![];
-    for id in ["u1", "u2", "u3", "u4", "u5"] {
+    for id in [
+        "u-s1", "u-s2", "u-s3", "u-s4", "u-s5", "u-s6a", "u-s6b", "u-s6c",
+    ] {
         let (render, _) = w.prepare(id);
         let (result, events) = w.run("voice.synthesize", json!({"render_request":render}), &[]);
         result.unwrap();
@@ -520,6 +645,16 @@ fn cli_describe_and_execute_carry_the_feature() {
     assert_eq!(render["language"], "en");
 }
 
+/// The execution_profile an advertised entry selects: `languages` and `features` are
+/// capability-only and never part of a request.
+fn entry_profile(entry: &Value) -> ExecutionProfile {
+    let mut p = entry.clone();
+    let p = p.as_object_mut().unwrap();
+    p.remove("languages");
+    p.remove("features");
+    serde_json::from_value(Value::Object(p.clone())).unwrap()
+}
+
 #[test]
 fn describe_advertises_exactly_the_accepted_reading_policies() {
     let d = describe();
@@ -544,10 +679,10 @@ fn describe_advertises_exactly_the_accepted_reading_policies() {
             );
             // Advertised values pass the settings gate; anything else is rejected there.
             let mut w = World::diagnostic();
-            w.profile = serde_json::from_value(p.clone()).unwrap();
+            w.profile = entry_profile(p);
             let (r, _) = w.run(
                 "voice.prepare",
-                json!({"script":w.script,"utterance_id":"u1"}),
+                json!({"script":w.script,"utterance_id":"u-s1"}),
                 &[FEATURE],
             );
             assert_ne!(r.unwrap_err().code, "unsupported_settings", "{value}");
@@ -558,8 +693,298 @@ fn describe_advertises_exactly_the_accepted_reading_policies() {
     w.profile = serde_json::from_value(json!({"profile_id":"supertonic3-v1","adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":[],"settings":{"text_normalization":"enfr-reading-v3"}})).unwrap();
     let (r, _) = w.run(
         "voice.prepare",
-        json!({"script":w.script,"utterance_id":"u1"}),
+        json!({"script":w.script,"utterance_id":"u-s1"}),
         &[FEATURE],
     );
     assert_eq!(r.unwrap_err().code, "unsupported_settings");
+}
+
+fn entries<'a>(d: &'a Value, op: &str) -> &'a Vec<Value> {
+    d["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["operation_id"] == op)
+        .unwrap()["profiles"]
+        .as_array()
+        .unwrap()
+}
+
+#[test]
+fn every_profile_entry_lists_its_languages_and_features() {
+    let d = describe();
+    for op in d["operations"].as_array().unwrap() {
+        let id = op["operation_id"].as_str().unwrap();
+        let operation_features = op["features"].as_array().unwrap();
+        let operation_languages = op["languages"].as_array().unwrap();
+        for p in op["profiles"].as_array().unwrap() {
+            let name = format!("{id} {} {}", p["profile_id"], p["adapter_version"]);
+            let languages = p["languages"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}"));
+            let features = p["features"].as_array().unwrap_or_else(|| panic!("{name}"));
+            // Subsets of the operation's languages and features.
+            assert!(!languages.is_empty());
+            assert!(
+                languages.iter().all(|l| operation_languages.contains(l)),
+                "{name}"
+            );
+            assert!(
+                features.iter().all(|f| operation_features.contains(f)),
+                "{name}"
+            );
+            let expected: Value = if p["profile_id"] == "piper-fr-v1" {
+                json!(["fr"])
+            } else {
+                json!(["en", "fr"])
+            };
+            assert_eq!(p["languages"], expected, "{name}");
+            // Features follow the entry, not the operation: prior versions do not claim the
+            // block-language feature, only the diagnostic profile claims the tone.
+            assert_eq!(
+                features.contains(&json!(FEATURE)),
+                id == "voice.prepare" && p["adapter_version"] == VERSION,
+                "{name}"
+            );
+            assert_eq!(
+                features.contains(&json!("diagnostic.audio")),
+                p["profile_id"] == "diagnostic-v1",
+                "{name}"
+            );
+            assert!(features.contains(&json!(GRANTS)), "{name}");
+        }
+    }
+    let piper: Vec<_> = entries(&d, "voice.prepare")
+        .iter()
+        .filter(|p| p["profile_id"] == "piper-fr-v1")
+        .collect();
+    assert!(!piper.is_empty());
+    // A request's profile is an entry without the capability-only keys.
+    assert_eq!(entry_profile(piper[0]).profile_id, "piper-fr-v1");
+}
+
+#[test]
+fn the_languages_an_entry_lists_are_what_the_request_check_accepts() {
+    // One table feeds describe and the check: for the engines that run in this test, every
+    // tag is accepted exactly when (ASCII case-insensitively) the entry lists it.
+    let d = describe();
+    for tag in ["en", "EN", "fr", "Fr", "de", "fr-FR", "en-GB", "f", ""] {
+        let listed = |entry: &Value| {
+            entry["languages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l.as_str().unwrap().eq_ignore_ascii_case(tag))
+        };
+        let diagnostic = entries(&d, "voice.prepare")
+            .iter()
+            .find(|p| p["profile_id"] == "diagnostic-v1" && p["adapter_version"] == VERSION)
+            .unwrap();
+        let mut w = World::new("diagnostic", "diagnostic-v1", "440hz", |script, _| {
+            script["utterances"][3]["language"] = json!(tag)
+        });
+        let (result, _) = w.run(
+            "voice.prepare",
+            json!({"script":w.script,"utterance_id":"u-s4"}),
+            &[FEATURE],
+        );
+        assert_eq!(result.is_ok(), listed(diagnostic), "{tag:?}");
+        if let Err(e) = result {
+            assert!(
+                ["unsupported_language", "invalid_request"].contains(&e.code.as_str()),
+                "{tag:?}: {}",
+                e.code
+            );
+        }
+    }
+}
+
+#[test]
+fn language_tags_match_ascii_case_insensitively_and_the_render_language_is_copied_verbatim() {
+    let mut w = World::new("diagnostic", "diagnostic-v1", "440hz", |script, _| {
+        script["utterances"][3]["language"] = json!("EN")
+    });
+    let (render, _) = w.prepare("u-s4");
+    // Accepted as "en", never rewritten: the request key follows the tag as written.
+    assert_eq!(w.get(&render)["language"], "EN");
+}
+
+fn read_as_world(engine: &str, profile_id: &str, preset: &str) -> World {
+    World::from_script(READ_AS_SCRIPT, engine, profile_id, preset, |_, _| {})
+}
+
+#[test]
+fn read_as_is_the_render_language_and_the_text_language_stays_in_the_script() {
+    let example: Value = serde_json::from_str(include_str!(
+        "fixtures/block-language/read-as/voice.prepare.json"
+    ))
+    .unwrap();
+    assert_eq!(example["request"]["required_features"], json!([FEATURE]));
+    let mut w = read_as_world("diagnostic", "diagnostic-v1", "440hz");
+    for (id, text_language, render_language) in [
+        ("u-s1", "fr", "fr"),
+        ("u-s2", "en", "fr"),
+        ("u-s4", "en", "fr"),
+        ("u-s6a", "fr", "fr"),
+        ("u-s6b", "en", "fr"),
+    ] {
+        let script = w.get(&json!(w.script));
+        let utterance = script["utterances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["utterance_id"] == id)
+            .unwrap()
+            .clone();
+        assert_eq!(utterance["language"], text_language, "{id}");
+        let (render, _) = w.prepare(id);
+        assert_eq!(w.get(&render)["language"], render_language, "{id}");
+    }
+}
+
+#[test]
+fn a_voice_that_cannot_speak_the_text_reads_it_as_the_book_language_but_never_falls_back() {
+    // Single-language native engine (French): English text without read_as is refused ...
+    let mut w = french_only_native();
+    let (result, _) = w.run(
+        "voice.prepare",
+        json!({"script":w.script,"utterance_id":"u-s4"}),
+        &[FEATURE],
+    );
+    assert_eq!(result.unwrap_err().code, "unsupported_language");
+    // ... the same utterance with read_as fr is prepared and keyed as French.
+    let mut w = World::from_script(
+        READ_AS_SCRIPT,
+        "external-native",
+        "external-native-v1",
+        "p",
+        |_, _| {},
+    );
+    let exe = Path::new("/bin/sh");
+    std::fs::create_dir_all(w.dir.path().join("profiles")).unwrap();
+    std::fs::write(
+        w.dir.path().join("profiles/external-native-v1.json"),
+        json!({"executable":exe,"executable_sha256":sha(&std::fs::read(exe).unwrap()),"args":[],"license":"MIT","languages":["fr"],"preset_ids":["p"],"model_sha256":[]}).to_string(),
+    )
+    .unwrap();
+    let (render, _) = w.prepare("u-s4");
+    assert_eq!(w.get(&render)["language"], "fr");
+    // A read_as the profile does not advertise is unsupported: Voice does not choose another.
+    let mut w = World::from_script(
+        READ_AS_SCRIPT,
+        "diagnostic",
+        "diagnostic-v1",
+        "440hz",
+        |script, _| script["utterances"][3]["read_as"] = json!("de"),
+    );
+    let before = w.objects();
+    let (result, events) = w.run(
+        "voice.prepare",
+        json!({"script":w.script,"utterance_id":"u-s4"}),
+        &[FEATURE],
+    );
+    assert_eq!(result.unwrap_err().code, "unsupported_language");
+    assert_eq!(events.last().unwrap()["error"]["code"], "unsupported");
+    assert_eq!(w.objects(), before);
+}
+
+#[test]
+fn read_as_must_be_a_nonempty_string() {
+    for bad in [json!(""), json!(7), json!(null)] {
+        let mut w = World::from_script(
+            READ_AS_SCRIPT,
+            "diagnostic",
+            "diagnostic-v1",
+            "440hz",
+            |script, _| script["utterances"][3]["read_as"] = bad.clone(),
+        );
+        let (result, events) = w.run(
+            "voice.prepare",
+            json!({"script":w.script,"utterance_id":"u-s4"}),
+            &[FEATURE],
+        );
+        assert_eq!(result.unwrap_err().code, "invalid_request", "{bad}");
+        assert_eq!(events.last().unwrap()["error"]["code"], "invalid_input");
+    }
+}
+
+#[test]
+fn read_as_script_synthesizes_with_the_render_language_and_exports() {
+    let mut w = read_as_world("diagnostic", "diagnostic-v1", "440hz");
+    let mut takes = vec![];
+    for id in [
+        "u-s1", "u-s2", "u-s3", "u-s4", "u-s5", "u-s6a", "u-s6b", "u-s6c",
+    ] {
+        let (render, _) = w.prepare(id);
+        let (result, events) = w.run("voice.synthesize", json!({"render_request":render}), &[]);
+        result.unwrap();
+        takes.push(w.artifact(&events, "take"));
+    }
+    let (result, _) = w.run(
+        "voice.export",
+        json!({"script":w.script,"takes":takes,"timings":[],"format":"wav"}),
+        &[],
+    );
+    result.unwrap();
+}
+
+#[test]
+fn c_entry_point_answers_describe_without_a_store() {
+    let call = |store: Option<&str>, input: &str| unsafe {
+        let store = store.map(|s| std::ffi::CString::new(s).unwrap());
+        let input = std::ffi::CString::new(input).unwrap();
+        let ptr = wb_voice_call(
+            store.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            input.as_ptr(),
+        );
+        let text = std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+        wb_voice_free(ptr);
+        text
+    };
+    let expected = describe();
+    // The store path is unused: a nonexistent one, an empty one and a null one all work, and
+    // nothing is created there.
+    let missing = tempfile::tempdir().unwrap().path().join("not-created");
+    for store in [Some(missing.to_str().unwrap()), Some(""), None] {
+        let text = call(store, r#"{"action":"describe"}"#);
+        assert_eq!(text.matches('\n').count(), 1, "one line");
+        assert!(text.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
+    }
+    assert!(!missing.exists());
+    // Other fields are ignored.
+    let text = call(
+        None,
+        r#"{"action":"describe","schema_version":1,"store_path":"/x","extra":[1]}"#,
+    );
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
+    // The document is the CLI's: it validates as a capabilities document and names the tokens.
+    assert_eq!(expected["wire_version"], "1.2.0");
+    // Anything else behaves as before: an invocation is executed, anything unparseable fails.
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().to_str().unwrap();
+    for input in [
+        r#"{"action":"describe-not"}"#,
+        "{",
+        r#"{"execution_id":"e","attempt_id":"a"}"#,
+    ] {
+        let text = call(Some(store), input);
+        let event: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(event["type"], "failed", "{input}");
+        assert_eq!(event["error"]["code"], "invalid_input");
+    }
+    let w = World::diagnostic();
+    let invocation = json!({"execution_id":"e","attempt_id":"a","request":{"operation_id":"voice.prepare","operation_version":1,"payload":{"script":w.script,"utterance_id":"u-s1"},"input_artifacts":w.grants,"required_features":[FEATURE],"execution_profile":w.profile}});
+    let text = call(w.dir.path().to_str(), &invocation.to_string());
+    let events: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["type"], "completed", "{events:?}");
+    // A null store is still refused for an invocation.
+    let text = call(None, &invocation.to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(text.trim()).unwrap()["type"],
+        "failed"
+    );
 }
