@@ -1,0 +1,102 @@
+{
+  "schema_id": "whisperbook.script",
+  "schema_version": 2,
+  "reading_book": {
+    "schema_id": "whisperbook.reading_book",
+    "schema_version": 2,
+    "sha256": "4255ee84017e1ca45b90dd1c72caf4e5d912c08bd93b478fd47d1a009944d52f",
+    "media_type": "application/json",
+    "byte_length": 1688
+  },
+  "segmentation": {
+    "schema_id": "whisperbook.segmentation",
+    "schema_version": 2,
+    "sha256": "ca96868c7d423042557a1ab91c35fe905388922a838b33ed0a86115978999565",
+    "media_type": "application/json",
+    "byte_length": 695
+  },
+  "attribution": {
+    "schema_id": "whisperbook.attribution",
+    "schema_version": 2,
+    "sha256": "10b1a63aec86f3791e432c459b5d4c34bd637f485fa02cd58d3239ef758e2f46",
+    "media_type": "application/json",
+    "byte_length": 1477
+  },
+  "voice_assignment": {
+    "schema_id": "whisperbook.voice_assignment",
+    "schema_version": 1,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "media_type": "application/json",
+    "byte_length": 0
+  },
+  "chapter_id": "ch1",
+  "utterances": [
+    {
+      "utterance_id": "u1",
+      "block_id": "b1",
+      "range": {
+        "start": 0,
+        "end": 36
+      },
+      "text": "Le train entra en gare à l’heure.",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 300,
+      "language": "fr"
+    },
+    {
+      "utterance_id": "u2",
+      "block_id": "b2",
+      "range": {
+        "start": 0,
+        "end": 25
+      },
+      "text": "« Good evening, Madam »",
+      "speaker_kind": "candidate",
+      "candidate_id": "c-inconnu",
+      "voice_id": "inconnu",
+      "pause_after_ms": 300,
+      "language": "en"
+    },
+    {
+      "utterance_id": "u3",
+      "block_id": "b2",
+      "range": {
+        "start": 25,
+        "end": 43
+      },
+      "text": ", dit l’inconnu.",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 300,
+      "language": "fr"
+    },
+    {
+      "utterance_id": "u4",
+      "block_id": "b3",
+      "range": {
+        "start": 0,
+        "end": 28
+      },
+      "text": "Is this the train to Calais?",
+      "speaker_kind": "candidate",
+      "candidate_id": "c-inconnu",
+      "voice_id": "inconnu",
+      "pause_after_ms": 300,
+      "language": "en"
+    },
+    {
+      "utterance_id": "u5",
+      "block_id": "b4",
+      "range": {
+        "start": 0,
+        "end": 22
+      },
+      "text": "Elle ne répondit pas.",
+      "speaker_kind": "narrator",
+      "voice_id": "narratrice",
+      "pause_after_ms": 300,
+      "language": "fr"
+    }
+  ]
+}

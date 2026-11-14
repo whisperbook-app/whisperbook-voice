@@ -5,6 +5,9 @@ use super::*;
 pub const PROFILE: &str = "enfr-reading-v1";
 /// Adds dialogue-dash handling; v1 output stays byte-for-byte unchanged.
 pub const PROFILE_V2: &str = "enfr-reading-v2";
+/// Every accepted `text_normalization` value; the first is the default. `describe` and
+/// request validation both read this list.
+pub const POLICIES: [&str; 2] = [PROFILE, PROFILE_V2];
 pub struct Realization {
     pub text: String,
     pub segments: Vec<Value>,

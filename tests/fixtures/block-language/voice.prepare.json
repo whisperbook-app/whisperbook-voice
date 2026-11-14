@@ -1,0 +1,79 @@
+{
+  "execution_id": "execution-1",
+  "attempt_id": "attempt-1",
+  "request": {
+    "operation_id": "voice.prepare",
+    "operation_version": 1,
+    "payload": {
+      "script": {
+        "schema_id": "whisperbook.script",
+        "schema_version": 2,
+        "sha256": "0e6a7cd60e40c1ae6bda9a439e7769cff5321cfe59330fff35d4791418c67890",
+        "media_type": "application/json",
+        "byte_length": 1897
+      },
+      "utterance_id": "u4"
+    },
+    "input_artifacts": [
+      {
+        "schema_id": "whisperbook.script",
+        "schema_version": 2,
+        "sha256": "0e6a7cd60e40c1ae6bda9a439e7769cff5321cfe59330fff35d4791418c67890",
+        "media_type": "application/json",
+        "byte_length": 1897
+      },
+      {
+        "schema_id": "whisperbook.reading_book",
+        "schema_version": 2,
+        "sha256": "4255ee84017e1ca45b90dd1c72caf4e5d912c08bd93b478fd47d1a009944d52f",
+        "media_type": "application/json",
+        "byte_length": 1688
+      },
+      {
+        "schema_id": "whisperbook.segmentation",
+        "schema_version": 2,
+        "sha256": "ca96868c7d423042557a1ab91c35fe905388922a838b33ed0a86115978999565",
+        "media_type": "application/json",
+        "byte_length": 695
+      },
+      {
+        "schema_id": "whisperbook.attribution",
+        "schema_version": 2,
+        "sha256": "10b1a63aec86f3791e432c459b5d4c34bd637f485fa02cd58d3239ef758e2f46",
+        "media_type": "application/json",
+        "byte_length": 1477
+      },
+      {
+        "schema_id": "whisperbook.chapter_slice",
+        "schema_version": 1,
+        "sha256": "e68bd0570b77e3136b1272ed43552aa316765e137ff0d0c42003a512ba537312",
+        "media_type": "application/json",
+        "byte_length": 541
+      },
+      {
+        "schema_id": "whisperbook.cast_candidates",
+        "schema_version": 1,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "media_type": "application/json",
+        "byte_length": 0
+      },
+      {
+        "schema_id": "whisperbook.voice_assignment",
+        "schema_version": 1,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "media_type": "application/json",
+        "byte_length": 0
+      }
+    ],
+    "required_features": [
+      "reading.block_language.v1"
+    ],
+    "execution_profile": {
+      "profile_id": "default",
+      "adapter_id": "example-adapter",
+      "adapter_version": "0.1.0",
+      "model_assets": [],
+      "settings": {}
+    }
+  }
+}

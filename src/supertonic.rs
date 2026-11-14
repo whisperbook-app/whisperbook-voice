@@ -457,7 +457,7 @@ pub(super) fn synthesize(
         ));
     }
     let language = s(render, "language")?;
-    if !["en", "fr"].contains(&language) {
+    if !engine_languages("supertonic3").contains(&language) {
         return Err(err(
             "unsupported_language",
             "Supertonic adapter supports exact en/fr language tags",

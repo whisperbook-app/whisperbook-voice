@@ -1,0 +1,22 @@
+{
+  "schema_id": "whisperbook.voice_library",
+  "schema_version": 1,
+  "voices": [
+    {
+      "voice_id": "narratrice",
+      "engine_id": "example-neural",
+      "preset_id": "f1",
+      "language": "fr",
+      "license": "MIT",
+      "model_assets": []
+    },
+    {
+      "voice_id": "inconnu",
+      "engine_id": "example-neural",
+      "preset_id": "m2",
+      "language": "fr",
+      "license": "MIT",
+      "model_assets": []
+    }
+  ]
+}
