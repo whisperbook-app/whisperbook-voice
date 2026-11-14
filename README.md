@@ -280,8 +280,12 @@ any chunk/take publication. The existing wire category is `unavailable`,
 conservative signal guards, not a phonetic or intelligibility assessment.
 `quality_observations` contains measured values under `audio_signal_measurements`.
 More than 98% silence or 1% near-full-scale samples emits `mostly_silent_audio`
-or `near_full_scale_audio`; a broad duration screen outside 1–100 alphanumeric
-characters/second for at least 20 characters emits `implausible_duration`.
+or `near_full_scale_audio`. The duration screen runs on the submitted engine
+text (written-out numbers count at spoken length), including short lines, and
+emits `implausible_duration` when audio seconds exceed characters/7 + 1 (run-on)
+or characters per second exceed 28 (dropped words). Duration is first
+scaled by the request's effective speed (`speed`, or `rate_wpm`/175), so the
+bounds describe normal speed.
 These warnings identify takes for review; the artifact bytes remain available.
 The host owns adoption policy: retry a flagged/failed utterance once with an
 explicit new regeneration variant and retain a visible failure if the retry
@@ -326,6 +330,12 @@ Voice 1.1.0 speech profiles may opt into
 participates in profile/effective identity. Profiles 0.1.0 and 1.0.0 reject it
 and retain their previous typography behavior; 1.1.0 without the setting also
 keeps typography-v2. Diagnostic input stays verbatim and rejects the setting.
+
+`enfr-reading-v2` is the same policy plus dialogue dashes: a leading `— ` or
+`– ` is dropped and a spaced mid-sentence ` — ` becomes `, ` (a single space
+after existing punctuation), in EN and FR. It is selected only by setting
+`text_normalization:"enfr-reading-v2"` on a 1.1.0 speech profile and is recorded
+as the `realization_version`; `enfr-reading-v1` output is unchanged.
 
 The reading policy expands bounded unsigned 64-bit integers and signed forms,
 years as cardinals, English comma-grouped thousands, EN/FR space/NBSP/thin-space

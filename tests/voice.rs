@@ -1348,6 +1348,25 @@ fn reading_normalization_is_explicit_versioned_and_flags_opaque_tokens() {
 }
 
 #[test]
+fn reading_v2_drops_turn_dashes_and_v1_engine_text_is_unchanged() {
+    let text = "— Attends. Je viens — dit-il — tout de suite.";
+    let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
+    f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
+    let v1 = f.prepared();
+    assert_eq!(f.get(&v1)["engine_text"], text);
+    f.profile.settings["text_normalization"] = json!(reading::PROFILE_V2);
+    let v2 = f.prepared();
+    let render = f.get(&v2);
+    assert_eq!(
+        render["engine_text"],
+        "Attends. Je viens, dit-il, tout de suite."
+    );
+    let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+    assert_eq!(map["realization_version"], reading::PROFILE_V2);
+    assert_ne!(v1, v2);
+}
+
+#[test]
 #[ignore = "Actual French Piper Siwis/Tom and optional simultaneous Supertonic native model smoke"]
 fn actual_piper_reading_profile_roundtrip() {
     let output_dir = std::env::var("VOICE_SMOKE_OUTPUT").unwrap_or_else(|_| "smoke-output".into());

@@ -484,11 +484,12 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .to_owned();
     Ok((rate, speed, binding, variant))
 }
-fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
+fn reading_enabled(p: &ExecutionProfile) -> Result<Option<&'static str>> {
     match p.settings.get("text_normalization") {
-        None => Ok(false),
-        Some(value) if p.adapter_version == VERSION && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
-        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 policy")),
+        None => Ok(None),
+        Some(value) if p.adapter_version == VERSION && p.profile_id != "diagnostic-v1" && value == reading::PROFILE => Ok(Some(reading::PROFILE)),
+        Some(value) if p.adapter_version == VERSION && p.profile_id != "diagnostic-v1" && value == reading::PROFILE_V2 => Ok(Some(reading::PROFILE_V2)),
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 or enfr-reading-v2 policy")),
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
@@ -911,13 +912,9 @@ fn prepare(
             ));
         }
     }
-    let (engine_text, segments, realization) = if reading_enabled(profile)? {
-        let normalized = reading::normalize(text, language, start, e)?;
-        (
-            normalized.text,
-            normalized.segments,
-            reading::PROFILE.to_owned(),
-        )
+    let (engine_text, segments, realization) = if let Some(policy) = reading_enabled(profile)? {
+        let normalized = reading::normalize_policy(text, language, start, e, policy)?;
+        (normalized.text, normalized.segments, policy.to_owned())
     } else {
         let (text, segments) = normalize_revision(text, e, start, legacy)?;
         (
@@ -1038,7 +1035,43 @@ fn speech_guard(pcm: &[i16], rate: u32) -> Result<()> {
     }
     Ok(())
 }
-fn audio_observations(pcm: &[i16], rate: u32, text: &str) -> Result<Vec<Value>> {
+/// Per-take duration screen, calibrated on the voice-engine benchmark: a take
+/// is too long above `chars / 7 + 1 s` (run-on) and too short above 28 chars/s
+/// (dropped words). The allowance keeps very short lines from being flagged.
+const DURATION_SLOW_CHARS_PER_SECOND: f64 = 7.0;
+const DURATION_FAST_CHARS_PER_SECOND: f64 = 28.0;
+const DURATION_ALLOWANCE_SECONDS: f64 = 1.0;
+/// `speed_factor` is the effective speaking-rate multiplier of the request
+/// (1.0 = normal); durations are rescaled so the bounds describe normal speed.
+fn duration_screen(chars: usize, seconds: f64, speed_factor: f64) -> Option<&'static str> {
+    if chars == 0 {
+        return None;
+    }
+    let seconds = seconds * speed_factor;
+    let chars = chars as f64;
+    if seconds > chars / DURATION_SLOW_CHARS_PER_SECOND + DURATION_ALLOWANCE_SECONDS {
+        Some("too long")
+    } else if chars / seconds > DURATION_FAST_CHARS_PER_SECOND {
+        Some("too short")
+    } else {
+        None
+    }
+}
+const NORMAL_RATE_WPM: f64 = 175.0;
+/// Effective speed multiplier of a render request: neural `speed`, else `rate_wpm / 175`.
+fn speed_factor(render: &Value) -> Option<f64> {
+    let settings = &render["settings"];
+    settings["speed"]
+        .as_f64()
+        .or_else(|| settings["rate_wpm"].as_f64().map(|w| w / NORMAL_RATE_WPM))
+        .filter(|f| f.is_finite() && *f > 0.0)
+}
+fn audio_observations(
+    pcm: &[i16],
+    rate: u32,
+    text: &str,
+    speed_factor: Option<f64>,
+) -> Result<Vec<Value>> {
     let m = measure_audio(pcm, rate)?;
     let mut observations = vec![
         json!({"code":"audio_signal_measurements","severity":"info","message":format!("Exact PCM measurements (silence |sample| <= 32; near-full-scale |sample| >= 32760): {}. Signal checks do not assess intelligibility or narration quality.",serde_json::to_string(&m).map_err(io)?)}),
@@ -1049,9 +1082,13 @@ fn audio_observations(pcm: &[i16], rate: u32, text: &str) -> Result<Vec<Value>> 
     if m.clipping_fraction > 0.01 {
         observations.push(json!({"code":"near_full_scale_audio","severity":"warning","message":"More than 1% of PCM samples are near full scale; review the take for clipping before export."}));
     }
-    let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
-    if letters >= 20 && !(1.0..=100.0).contains(&(letters as f64 / m.duration_seconds)) {
-        observations.push(json!({"code":"implausible_duration","severity":"warning","message":"Speech duration is outside a broad 1–100 alphanumeric characters/second screening range for at least 20 characters; review the take. This heuristic is not speech alignment."}));
+    if speed_factor.is_none() && !text.is_empty() {
+        observations.push(json!({"code":"duration_screen_skipped","severity":"info","message":"The request carries no speed or rate_wpm setting, so the duration screen was not applied."}));
+    }
+    if let Some(finding) =
+        speed_factor.and_then(|f| duration_screen(text.chars().count(), m.duration_seconds, f))
+    {
+        observations.push(json!({"code":"implausible_duration","severity":"warning","message":format!("Speech duration is {finding} for the {} characters of submitted engine text (screen: audio longer than characters/{DURATION_SLOW_CHARS_PER_SECOND} + {DURATION_ALLOWANCE_SECONDS} s, or more than {DURATION_FAST_CHARS_PER_SECOND} characters/second); review the take. This heuristic is not speech alignment.",text.chars().count())}));
     }
     Ok(observations)
 }
@@ -1593,7 +1630,7 @@ pub fn execute(
             let diagnostic = req.execution_profile.profile_id == "diagnostic-v1";
             let mut quality = vec![];
             if ["voice.prepare", "voice.synthesize"].contains(&req.operation_id.as_str())
-                && reading_enabled(&req.execution_profile)?
+                && reading_enabled(&req.execution_profile)?.is_some()
             {
                 let render = if req.operation_id == "voice.prepare" {
                     let render = output
@@ -1610,11 +1647,12 @@ pub fn execute(
                     .find(|u| u["utterance_id"] == render["utterance_id"])
                     .unwrap();
                 quality.extend(
-                    reading::normalize(
+                    reading::normalize_policy(
                         s(utterance, "text")?,
                         s(&render, "language")?,
                         utterance["range"]["start"].as_u64().unwrap() as usize,
                         s(&render, "engine_id")?,
+                        reading_enabled(&req.execution_profile)?.unwrap_or(reading::PROFILE),
                     )?
                     .warnings,
                 );
@@ -1624,9 +1662,14 @@ pub fn execute(
                     let (pcm, rate) = decode_wav(&store.read_verified(audio)?)?;
                     let render = typed(&store, &req.payload["render_request"], "render_request")?;
                     if render["engine_id"] == "diagnostic" {
-                        quality.extend(audio_observations(&pcm, rate, "")?);
+                        quality.extend(audio_observations(&pcm, rate, "", None)?);
                     } else {
-                        quality.extend(audio_observations(&pcm, rate, s(&render, "engine_text")?)?);
+                        quality.extend(audio_observations(
+                            &pcm,
+                            rate,
+                            s(&render, "engine_text")?,
+                            speed_factor(&render),
+                        )?);
                     }
                 }
             }
@@ -1745,6 +1788,57 @@ mod audio_quality_tests {
         );
     }
     #[test]
+    fn duration_screen_flags_run_ons_and_dropped_words_but_not_short_lines() {
+        assert_eq!(duration_screen(61, 19.5, 1.0), Some("too long"));
+        assert_eq!(duration_screen(125, 3.0, 1.0), Some("too short"));
+        for (chars, seconds) in [(8, 1.37), (117, 8.1), (35, 3.1), (19, 0.99)] {
+            assert_eq!(
+                duration_screen(chars, seconds, 1.0),
+                None,
+                "{chars}/{seconds}"
+            );
+        }
+        let pcm = vec![500; 8000 * 20];
+        let flagged = audio_observations(&pcm, 8000, &"a".repeat(61), Some(1.0)).unwrap();
+        assert!(flagged.iter().any(|q| q["code"] == "implausible_duration"));
+        let ok = audio_observations(&vec![500; 11000], 8000, "Attends.", Some(1.0)).unwrap();
+        assert!(!ok.iter().any(|q| q["code"] == "implausible_duration"));
+    }
+    #[test]
+    fn duration_screen_scales_with_speed_at_both_ends_of_each_range() {
+        // 117 chars in 8.1 s is plausible at normal speed (14.4 chars/s).
+        // neural speed 0.5..=2.0: slower speech takes proportionally longer.
+        for speed in [0.5, 2.0] {
+            assert_eq!(
+                duration_screen(117, 8.1 / speed, speed),
+                None,
+                "speed {speed}"
+            );
+        }
+        // rate_wpm 80..=400, normal 175.
+        for wpm in [80.0, 400.0] {
+            let factor = wpm / NORMAL_RATE_WPM;
+            assert_eq!(
+                duration_screen(117, 8.1 / factor, factor),
+                None,
+                "wpm {wpm}"
+            );
+        }
+        // Without scaling the same slow takes would have been flagged.
+        assert_eq!(duration_screen(35, 6.2, 1.0), Some("too long"));
+        assert_eq!(duration_screen(35, 6.2, 0.5), None);
+        // Real failures stay flagged under a non-default speed.
+        assert_eq!(duration_screen(61, 19.5 / 0.5, 0.5), Some("too long"));
+        assert_eq!(duration_screen(125, 3.0 / 2.0, 2.0), Some("too short"));
+        // Factor extraction from the render request.
+        assert_eq!(speed_factor(&json!({"settings":{"speed":0.5}})), Some(0.5));
+        assert_eq!(
+            speed_factor(&json!({"settings":{"rate_wpm":350}})),
+            Some(2.0)
+        );
+        assert_eq!(speed_factor(&json!({"settings":{}})), None);
+    }
+    #[test]
     fn conservative_guards_and_review_warnings_do_not_modify_pcm() {
         for pcm in [vec![0; 8000], vec![3; 8000], vec![500; 399]] {
             let failure = speech_guard(&pcm, 8000).unwrap_err();
@@ -1753,8 +1847,13 @@ mod audio_quality_tests {
         }
         let clipped = vec![i16::MIN; 8000];
         speech_guard(&clipped, 8000).unwrap();
-        let warnings =
-            audio_observations(&clipped, 8000, "A sufficiently long spoken sentence.").unwrap();
+        let warnings = audio_observations(
+            &clipped,
+            8000,
+            "A sufficiently long spoken sentence.",
+            Some(1.0),
+        )
+        .unwrap();
         assert!(warnings
             .iter()
             .any(|q| q["code"] == "near_full_scale_audio"));
@@ -1762,12 +1861,12 @@ mod audio_quality_tests {
         let mut mostly_silent = vec![0; 8000];
         mostly_silent[4000] = 500;
         speech_guard(&mostly_silent, 8000).unwrap();
-        assert!(audio_observations(&mostly_silent, 8000, "")
+        assert!(audio_observations(&mostly_silent, 8000, "", None)
             .unwrap()
             .iter()
             .any(|q| q["code"] == "mostly_silent_audio"));
         let brief = vec![500; 800];
-        assert!(audio_observations(&brief, 8000, &"a".repeat(30))
+        assert!(audio_observations(&brief, 8000, &"a".repeat(30), Some(1.0))
             .unwrap()
             .iter()
             .any(|q| q["code"] == "implausible_duration"));
