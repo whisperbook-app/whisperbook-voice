@@ -17,6 +17,7 @@ use std::{
 
 pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const LEGACY_VERSION: &str = "0.1.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
 #[no_mangle]
 pub extern "C" fn wb_voice_release_models() {
@@ -51,7 +52,7 @@ fn wire_error(error: &Error) -> Value {
             "limit_exceeded" => "resource_exhausted",
             "profile_drift" | "stale_timing" | "stale_revision" => "conflict",
             "artifact_integrity" | "artifact_collision" => "integrity_failure",
-            "io_error" | "synthesis_failed" | "internal_error" => "unavailable",
+            "io_error" | "synthesis_failed" | "audio_quality" | "internal_error" => "unavailable",
             _ => "invalid_input",
         }
     };
@@ -339,7 +340,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_text_bytes: 65536,
-            max_audio_frames: 22050 * 60 * 10,
+            max_audio_frames: 44100 * 60 * 10,
             max_engine_ms: 120_000,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -362,6 +363,7 @@ pub fn describe() -> Value {
   let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42});
   let mut profiles=vec![neural,profile("diagnostic-v1")];if cfg!(target_os="macos"){profiles.push(profile("system-say-v1"));}profiles.push(profile("external-native-v1"));
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
+  let legacy=profiles.iter().cloned().map(|mut p|{p["adapter_version"]=json!(LEGACY_VERSION);p}).collect::<Vec<_>>();profiles.extend(legacy);
   json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
     json!({"wire_version":"1.0.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
@@ -369,6 +371,14 @@ pub fn describe() -> Value {
 
 /// Normalizes typography for the selected engine, preserving auditable UTF-8 byte maps.
 pub fn normalize(text: &str, engine: &str, base: usize) -> Result<(String, Vec<Value>)> {
+    normalize_revision(text, engine, base, false)
+}
+fn normalize_revision(
+    text: &str,
+    engine: &str,
+    base: usize,
+    legacy: bool,
+) -> Result<(String, Vec<Value>)> {
     if ![
         "system-say",
         "external-native",
@@ -389,8 +399,11 @@ pub fn normalize(text: &str, engine: &str, base: usize) -> Result<(String, Vec<V
         } else {
             match c {
                 '\u{a0}' | '\u{202f}' | '\n' | '\r' | '\t' => out.push(' '),
+                '\u{2028}' | '\u{2029}' if !legacy => out.push(' '),
+                '\u{ad}' | '\u{200b}' | '\u{feff}' if !legacy => {}
                 '“' | '”' | '«' | '»' => out.push('"'),
                 '’' => out.push('\''),
+                '‘' | 'ʼ' if !legacy => out.push('\''),
                 '…' => out.push_str("..."),
                 _ => out.push(c),
             }
@@ -612,7 +625,7 @@ fn profile_hash(store: &Store, p: &ExecutionProfile) -> Result<String> {
     Ok(sha(&canonical(&json!({"profile":p,"source":source}))?))
 }
 
-fn suggest(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
+fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<ArtifactRef>> {
     shape(p, &["cast_candidates", "voice_library"])?;
     let cast = typed(store, &p["cast_candidates"], "cast_candidates")?;
     let lib = typed(store, &p["voice_library"], "voice_library")?;
@@ -621,7 +634,49 @@ fn suggest(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
         .first()
         .ok_or_else(|| err("unsupported_voice", "Empty voice library"))?;
     let voice_id = s(first, "voice_id")?;
-    let assignments=a(&cast,"candidates")?.iter().map(|c|Ok(json!({"speaker_kind":"candidate","candidate_id":s(c,"candidate_id")?,"voice_id":voice_id}))).collect::<Result<Vec<_>>>()?;
+    let language = s(first, "language")?.split('-').next().unwrap();
+    let mut voice_ids = HashSet::new();
+    let mut compatible = vec![];
+    for voice in voices {
+        let id = s(voice, "voice_id")?;
+        if id.is_empty() || !voice_ids.insert(id) {
+            return Err(err(
+                "invalid_profile",
+                "Voice IDs must be nonempty and unique",
+            ));
+        }
+        if voice["engine_id"] == first["engine_id"]
+            && s(voice, "language")?.split('-').next() == Some(language)
+            && voice["model_assets"] == first["model_assets"]
+        {
+            compatible.push(id);
+        }
+    }
+    let characters = if profile.adapter_version == LEGACY_VERSION {
+        &compatible[..1]
+    } else if compatible.len() > 1 {
+        &compatible[1..]
+    } else {
+        &compatible[..]
+    };
+    let mut candidates = a(&cast, "candidates")?
+        .iter()
+        .map(|c| s(c, "candidate_id"))
+        .collect::<Result<Vec<_>>>()?;
+    if profile.adapter_version != LEGACY_VERSION {
+        candidates.sort_unstable();
+    }
+    let mut unique = HashSet::new();
+    if candidates
+        .iter()
+        .any(|id| id.is_empty() || !unique.insert(*id))
+    {
+        return Err(err(
+            "invalid_request",
+            "Candidate IDs must be nonempty and unique",
+        ));
+    }
+    let assignments = candidates.iter().enumerate().map(|(i, id)| json!({"speaker_kind":"candidate","candidate_id":id,"voice_id":characters[i % characters.len()]})).collect::<Vec<_>>();
     Ok(vec![store.put_json(&artifact("voice_assignment",json!({"cast_candidates":p["cast_candidates"],"voice_library":p["voice_library"],"assignments":assignments,"narrator_voice_id":voice_id})))?])
 }
 /// Normative synthesis identity; provenance-only script/map/logical voice IDs are excluded.
@@ -677,6 +732,17 @@ fn prepare(
         ));
     }
     let id = s(p, "utterance_id")?;
+    let legacy = profile.adapter_version == LEGACY_VERSION;
+    let mut ids = HashSet::new();
+    for utterance in a(&script, "utterances")? {
+        let candidate = s(utterance, "utterance_id")?;
+        if candidate.is_empty() || !ids.insert(candidate) {
+            return Err(err(
+                "invalid_request",
+                "Script utterance IDs must be nonempty and unique",
+            ));
+        }
+    }
     let u = a(&script, "utterances")?
         .iter()
         .find(|u| u["utterance_id"] == id)
@@ -687,7 +753,12 @@ fn prepare(
             )
         })?;
     let text = s(u, "text")?;
-    if text.is_empty() || text.len() > limits.max_text_bytes {
+    if (if legacy {
+        text.is_empty()
+    } else {
+        !text.chars().any(char::is_alphanumeric)
+    }) || text.len() > limits.max_text_bytes
+    {
         return Err(err("limit_exceeded", "Empty or oversized utterance"));
     }
     let reading = typed(store, &script["reading_book"], "reading_book")?;
@@ -722,7 +793,10 @@ fn prepare(
         ));
     }
     let language = s(voice, "language")?;
-    if !language.starts_with("en") && !language.starts_with("fr") {
+    if !["en", "fr"]
+        .iter()
+        .any(|tag| language == *tag || language.starts_with(&format!("{tag}-")))
+    {
         return Err(err(
             "unsupported_language",
             "Initial normalization supports EN/FR",
@@ -797,8 +871,9 @@ fn prepare(
             ));
         }
     }
-    let (engine_text, segments) = normalize(text, e, start)?;
-    let map=store.put_json(&artifact("realized_text_map",json!({"script":p["script"],"utterance_id":id,"engine_text":engine_text,"segments":segments,"realization_version":format!("{e}-typography-v1")})))?;
+    let (engine_text, segments) = normalize_revision(text, e, start, legacy)?;
+    let realization = if legacy { 1 } else { 2 };
+    let map=store.put_json(&artifact("realized_text_map",json!({"script":p["script"],"utterance_id":id,"engine_text":engine_text,"segments":segments,"realization_version":format!("{e}-typography-v{realization}")})))?;
     let mut resolved_settings = profile.settings.clone();
     let resolved = resolved_settings.as_object_mut().unwrap();
     resolved.remove("variant_id");
@@ -849,6 +924,74 @@ fn wav(pcm: &[i16], rate: u32) -> Result<Vec<u8>> {
         w.finalize().map_err(io)?;
     }
     Ok(c.into_inner())
+}
+
+/// Signal measurements on the exact published PCM, not an intelligibility score.
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioMeasurements {
+    pub sample_frames: usize,
+    pub duration_seconds: f64,
+    pub peak: f64,
+    pub rms: f64,
+    pub silence_fraction: f64,
+    pub clipping_fraction: f64,
+}
+pub fn measure_audio(pcm: &[i16], rate: u32) -> Result<AudioMeasurements> {
+    if pcm.is_empty() || !(8000..=48000).contains(&rate) {
+        return Err(err("invalid_audio", "Expected nonempty PCM at 8–48kHz"));
+    }
+    let mut peak = 0_i32;
+    let mut squares = 0.0_f64;
+    let mut silence = 0_usize;
+    let mut clipping = 0_usize;
+    for &sample in pcm {
+        // Widen before abs: PCM's negative full scale is -32768.
+        let magnitude = i32::from(sample).abs();
+        peak = peak.max(magnitude);
+        squares += (f64::from(sample) / 32768.0).powi(2);
+        silence += usize::from(magnitude <= 32);
+        clipping += usize::from(magnitude >= 32760);
+    }
+    let n = pcm.len() as f64;
+    Ok(AudioMeasurements {
+        sample_frames: pcm.len(),
+        duration_seconds: n / f64::from(rate),
+        peak: f64::from(peak) / 32768.0,
+        rms: (squares / n).sqrt(),
+        silence_fraction: silence as f64 / n,
+        clipping_fraction: clipping as f64 / n,
+    })
+}
+fn speech_guard(pcm: &[i16], rate: u32) -> Result<()> {
+    let measured = measure_audio(pcm, rate)?;
+    if measured.duration_seconds < 0.05 || measured.peak <= 3.0 / 32768.0 {
+        return Err(Error {
+            code: "audio_quality".into(),
+            message: format!(
+                "Speech output is under 50ms or near digital silence: {}",
+                serde_json::to_string(&measured).map_err(io)?
+            ),
+            retryable: true,
+        });
+    }
+    Ok(())
+}
+fn audio_observations(pcm: &[i16], rate: u32, text: &str) -> Result<Vec<Value>> {
+    let m = measure_audio(pcm, rate)?;
+    let mut observations = vec![
+        json!({"code":"audio_signal_measurements","severity":"info","message":format!("Exact PCM measurements (silence |sample| <= 32; near-full-scale |sample| >= 32760): {}. Signal checks do not assess intelligibility or narration quality.",serde_json::to_string(&m).map_err(io)?)}),
+    ];
+    if m.silence_fraction > 0.98 {
+        observations.push(json!({"code":"mostly_silent_audio","severity":"warning","message":"More than 98% of PCM samples are below the documented silence threshold; review the take before export."}));
+    }
+    if m.clipping_fraction > 0.01 {
+        observations.push(json!({"code":"near_full_scale_audio","severity":"warning","message":"More than 1% of PCM samples are near full scale; review the take for clipping before export."}));
+    }
+    let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+    if letters >= 20 && !(1.0..=100.0).contains(&(letters as f64 / m.duration_seconds)) {
+        observations.push(json!({"code":"implausible_duration","severity":"warning","message":"Speech duration is outside a broad 1–100 alphanumeric characters/second screening range for at least 20 characters; review the take. This heuristic is not speech alignment."}));
+    }
+    Ok(observations)
 }
 fn decode_wav(bytes: &[u8]) -> Result<(Vec<i16>, u32)> {
     let mut r = hound::WavReader::new(Cursor::new(bytes))
@@ -1049,6 +1192,9 @@ fn synthesize(
     }
     let pcm = synth_pcm(store, &r, profile, limits)?;
     let rate = r["settings"]["sample_rate"].as_u64().unwrap() as u32;
+    if r["engine_id"] != "diagnostic" {
+        speech_guard(&pcm, rate)?;
+    }
     // The engine's complete immutable PCM is the timeline. Commit each exact chunk before announcing it.
     let mut start = 0;
     for chunk in pcm.chunks((rate as usize / 5).max(1)) {
@@ -1128,8 +1274,12 @@ fn export(
     let mut output = vec![];
     let mut rate = None;
     let mut expected = HashSet::new();
+    let mut utterance_ids = HashSet::new();
     for (i, t) in takes.iter().enumerate() {
         limits.check()?;
+        if !utterance_ids.insert(s(&utterances[i], "utterance_id")?) {
+            return Err(err("invalid_export", "Duplicate script utterance ID"));
+        }
         let take = typed(store, t, "take")?;
         let render = typed(store, &take["render_request"], "render_request")?;
         let desired = prepare(
@@ -1155,7 +1305,6 @@ fn export(
             ));
         }
         rate = Some(hz);
-        output.extend(pcm);
         let pause = utterances[i]["pause_after_ms"]
             .as_u64()
             .ok_or_else(|| err("invalid_export", "Pause must be unsigned milliseconds"))?;
@@ -1163,10 +1312,14 @@ fn export(
             return Err(err("limit_exceeded", "Pause exceeds 60 seconds"));
         }
         let silence = (pause * hz as u64 / 1000) as usize;
-        output.resize(output.len() + silence, 0);
-        if output.len() > limits.max_audio_frames {
-            return Err(err("limit_exceeded", "Export frame limit exceeded"));
-        }
+        let next_len = output
+            .len()
+            .checked_add(pcm.len())
+            .and_then(|n| n.checked_add(silence))
+            .filter(|n| *n <= limits.max_audio_frames)
+            .ok_or_else(|| err("limit_exceeded", "Export frame limit exceeded"))?;
+        output.extend(pcm);
+        output.resize(next_len, 0);
         expected.insert(reference(t)?);
     }
     for tref in timings {
@@ -1275,7 +1428,7 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || req.execution_profile.adapter_version != VERSION
+            || ![VERSION, LEGACY_VERSION].contains(&req.execution_profile.adapter_version.as_str())
         {
             return Err(err(
                 "unsupported_profile",
@@ -1307,7 +1460,7 @@ pub fn execute(
             json!({"type":"progress","done":0,"total":1,"message":"Validated explicit artifact grants"}),
         );
         let output = match req.operation_id.as_str() {
-            "voice.suggest" => suggest(&store, &req.payload)?,
+            "voice.suggest" => suggest(&store, &req.payload, &req.execution_profile)?,
             "voice.prepare" => prepare(
                 &store,
                 &req.payload,
@@ -1344,6 +1497,17 @@ pub fn execute(
             }
             let diagnostic = req.execution_profile.profile_id == "diagnostic-v1";
             let mut quality = vec![];
+            if req.operation_id == "voice.synthesize" {
+                if let Some(audio) = output.iter().find(|r| r.media_type == "audio/wav") {
+                    let (pcm, rate) = decode_wav(&store.read_verified(audio)?)?;
+                    let render = typed(&store, &req.payload["render_request"], "render_request")?;
+                    if render["engine_id"] == "diagnostic" {
+                        quality.extend(audio_observations(&pcm, rate, "")?);
+                    } else {
+                        quality.extend(audio_observations(&pcm, rate, s(&render, "engine_text")?)?);
+                    }
+                }
+            }
             if diagnostic {
                 quality.push(json!({"code":"diagnostic_audio","message":"Protocol test tone; not speech or narration quality evidence","severity":"warning"}));
             }
@@ -1440,5 +1604,50 @@ pub unsafe extern "C" fn wb_voice_call(
 pub unsafe extern "C" fn wb_voice_free(ptr: *mut std::ffi::c_char) {
     if !ptr.is_null() {
         drop(unsafe { std::ffi::CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod audio_quality_tests {
+    use super::*;
+    #[test]
+    fn legacy_native_realization_retains_original_typography() {
+        let text = "\u{feff}au\u{ad}jourd’hui\u{2028}lʼété";
+        assert_eq!(
+            normalize_revision(text, "supertonic3", 0, true).unwrap().0,
+            "\u{feff}au\u{ad}jourd'hui\u{2028}lʼété"
+        );
+        assert_eq!(
+            normalize_revision(text, "supertonic3", 0, false).unwrap().0,
+            "aujourd'hui l'été"
+        );
+    }
+    #[test]
+    fn conservative_guards_and_review_warnings_do_not_modify_pcm() {
+        for pcm in [vec![0; 8000], vec![3; 8000], vec![500; 399]] {
+            let failure = speech_guard(&pcm, 8000).unwrap_err();
+            assert_eq!(failure.code, "audio_quality");
+            assert!(failure.retryable);
+        }
+        let clipped = vec![i16::MIN; 8000];
+        speech_guard(&clipped, 8000).unwrap();
+        let warnings =
+            audio_observations(&clipped, 8000, "A sufficiently long spoken sentence.").unwrap();
+        assert!(warnings
+            .iter()
+            .any(|q| q["code"] == "near_full_scale_audio"));
+        assert_eq!(clipped[0], i16::MIN);
+        let mut mostly_silent = vec![0; 8000];
+        mostly_silent[4000] = 500;
+        speech_guard(&mostly_silent, 8000).unwrap();
+        assert!(audio_observations(&mostly_silent, 8000, "")
+            .unwrap()
+            .iter()
+            .any(|q| q["code"] == "mostly_silent_audio"));
+        let brief = vec![500; 800];
+        assert!(audio_observations(&brief, 8000, &"a".repeat(30))
+            .unwrap()
+            .iter()
+            .any(|q| q["code"] == "implausible_duration"));
     }
 }

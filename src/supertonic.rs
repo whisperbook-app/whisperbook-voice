@@ -419,6 +419,21 @@ pub fn release_models() -> Result<()> {
     Ok(())
 }
 
+fn pcm16(samples: &[f32]) -> Result<Vec<i16>> {
+    if samples.iter().any(|x| !x.is_finite()) {
+        return Err(err(
+            "invalid_audio",
+            "Neural output contains non-finite samples",
+        ));
+    }
+    // Check every sample before any conversion; Rust's saturating casts must
+    // never silently turn NaN into a valid-looking zero sample.
+    Ok(samples
+        .iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect())
+}
+
 pub(super) fn synthesize(
     store: &Store,
     render: &Value,
@@ -510,19 +525,7 @@ pub(super) fn synthesize(
                 ));
             }
             let samples = std::slice::from_raw_parts(a.samples, a.n as usize);
-            if samples.iter().any(|x| !x.is_finite()) {
-                return Err(err(
-                    "invalid_audio",
-                    "Neural output contains non-finite samples",
-                ));
-            }
-            if !samples.iter().any(|s| s.abs() > 0.0001) {
-                return Err(err("invalid_audio", "Neural speech is silent"));
-            }
-            Ok(samples
-                .iter()
-                .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-                .collect())
+            pcm16(samples)
         })();
         if !audio.is_null() {
             (engine.destroy_audio)(audio);
@@ -534,6 +537,16 @@ pub(super) fn synthesize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn float_audio_rejects_nonfinite_before_cast_and_saturates_safely() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(pcm16(&[0.1, invalid]).unwrap_err().code, "invalid_audio");
+        }
+        assert_eq!(
+            pcm16(&[-f32::MAX, -1.0, 0.0, 1.0, f32::MAX]).unwrap(),
+            [-32767, -32767, 0, 32767, 32767]
+        );
+    }
     fn profile() -> ExecutionProfile {
         ExecutionProfile {
             profile_id: PROFILE.into(),

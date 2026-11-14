@@ -192,7 +192,7 @@ fn actual_supertonic_speech_en_fr() {
         let mut reader = hound::WavReader::new(std::io::Cursor::new(&wav_bytes)).unwrap();
         let pcm: Vec<i16> = reader.samples::<i16>().map(|v| v.unwrap()).collect();
         assert_eq!(reader.spec().sample_rate, 44100);
-        assert!(pcm.len() > 44100 && pcm.iter().any(|x| x.abs() > 100));
+        assert!(pcm.len() > 44100 && pcm.iter().any(|x| i32::from(*x).abs() > 100));
         let mut chunks = Vec::new();
         for e in events.iter().filter(|e| e["type"] == "audio_chunk") {
             let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
@@ -211,7 +211,8 @@ fn actual_supertonic_speech_en_fr() {
         let wav_path =
             std::path::Path::new(&output_dir).join(format!("supertonic3-{language}.wav"));
         std::fs::write(wav_path, wav_bytes).unwrap();
-        report.push(json!({"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"chunk_wav_parity":true,"subjective_quality":"not assessed"}));
+        let measurements = measure_audio(&pcm, 44100).unwrap();
+        report.push(json!({"measurements":measurements,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"chunk_wav_parity":true,"subjective_quality":"not assessed"}));
         wb_voice_release_models();
         assert!(
             stage_names().is_empty(),
@@ -241,6 +242,10 @@ fn bilingual_maps_preserve_utf8_boundaries_and_intent() {
     for (text, want) in [
         ("“Hello…”, she said.", "\"Hello...\", she said."),
         ("« L’été\u{202f}! »", "\" L'été ! \""),
+        (
+            "\u{feff}Au\u{ad}jourd’hui\u{2028}lʼété\u{200b}.",
+            "Aujourd'hui l'été.",
+        ),
     ] {
         let (realized, map) = normalize(text, "system-say", 7).unwrap();
         assert_eq!(realized, want);
@@ -258,6 +263,26 @@ fn bilingual_maps_preserve_utf8_boundaries_and_intent() {
                 .is_some());
         }
     }
+}
+#[test]
+fn signal_measurements_handle_full_scale_negative_pcm_and_report_exact_metrics() {
+    let measured = measure_audio(&[i16::MIN, 0, 32, 32767], 8000).unwrap();
+    assert_eq!(measured.sample_frames, 4);
+    assert_eq!(measured.duration_seconds, 0.0005);
+    assert_eq!(measured.peak, 1.0);
+    assert_eq!(measured.silence_fraction, 0.5);
+    assert_eq!(measured.clipping_fraction, 0.5);
+    assert!(measured.rms.is_finite() && measured.rms > 0.7);
+    assert!(measure_audio(&[], 44100).is_err());
+    assert!(measure_audio(&[0], 0).is_err());
+    let mut f = Fixture::new("diagnostic", "Signal measurement.", "en", "tone");
+    let render = f.prepared();
+    let (_, events) = f.synth(&render);
+    assert!(events.last().unwrap()["result"]["quality_observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["code"] == "audio_signal_measurements"));
 }
 #[test]
 fn durable_chunks_equal_final_pcm_and_takes_have_attempt_identity() {
@@ -512,7 +537,9 @@ fn actual_system_speech_en_fr() {
             .unwrap();
         assert!(bytes.len() > 22050);
         let mut wav = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
-        assert!(wav.samples::<i16>().any(|v| v.unwrap().abs() > 100));
+        assert!(wav
+            .samples::<i16>()
+            .any(|v| i32::from(v.unwrap()).abs() > 100));
         std::fs::write(out.join(format!("{lang}.wav")), bytes).unwrap();
         std::fs::write(
             out.join(format!("{lang}-events.ndjson")),
@@ -551,8 +578,10 @@ fn external_native_is_pinned_and_enforces_process_deadlines() {
             },
         )
         .unwrap();
-        for _ in 0..1000 {
-            writer.write_sample(0_i16).unwrap();
+        for i in 0..2205 {
+            writer
+                .write_sample(if i % 2 == 0 { 500_i16 } else { -500_i16 })
+                .unwrap();
         }
         writer.finalize().unwrap();
     }
@@ -561,7 +590,7 @@ fn external_native_is_pinned_and_enforces_process_deadlines() {
     std::fs::write(
         &source,
         format!(
-            "use std::io::Write; fn main() {{ std::io::stdout().write_all(&{:?}).unwrap(); }}",
+            "use std::io::Write; fn main() {{ let mut bytes = {:?}; if std::env::args().nth(1).is_some() {{ bytes[44..].fill(0); }} std::io::stdout().write_all(&bytes).unwrap(); }}",
             bytes.into_inner()
         ),
     )
@@ -575,7 +604,7 @@ fn external_native_is_pinned_and_enforces_process_deadlines() {
         .success());
     let profiles = f.dir.path().join("profiles");
     std::fs::create_dir(&profiles).unwrap();
-    let mut config = json!({"executable":executable,"executable_sha256":sha(&std::fs::read(&executable).unwrap()),"args":[],"license":"Synthetic silent adapter protocol fixture, not speech","languages":["en"],"preset_ids":["fixture"],"model_sha256":[]});
+    let mut config = json!({"executable":executable,"executable_sha256":sha(&std::fs::read(&executable).unwrap()),"args":[],"license":"Synthetic audio adapter protocol fixture, not speech","languages":["en"],"preset_ids":["fixture"],"model_sha256":[]});
     std::fs::write(
         profiles.join("external-native-v1.json"),
         canonical(&config).unwrap(),
@@ -583,7 +612,22 @@ fn external_native_is_pinned_and_enforces_process_deadlines() {
     .unwrap();
     let render = f.prepared();
     let (take, _) = f.synth(&render);
-    assert_eq!(f.get(&take)["sample_frames"], 1000);
+    assert_eq!(f.get(&take)["sample_frames"], 2205);
+    config["args"] = json!(["silent"]);
+    std::fs::write(
+        profiles.join("external-native-v1.json"),
+        canonical(&config).unwrap(),
+    )
+    .unwrap();
+    let silent_render = f.prepared();
+    let (failed, events) = f.run("voice.synthesize", json!({"render_request":silent_render}));
+    assert_eq!(failed.unwrap_err().code, "audio_quality");
+    assert_eq!(events.last().unwrap()["error"]["code"], "unavailable");
+    assert_eq!(events.last().unwrap()["error"]["retryable"], true);
+    assert!(!events
+        .iter()
+        .any(|e| e["type"] == "audio_chunk" || e["type"] == "artifact"));
+    config["args"] = json!([]);
     config["executable_sha256"] = json!("0".repeat(64));
     std::fs::write(
         profiles.join("external-native-v1.json"),
@@ -803,4 +847,279 @@ fn export_rejects_backwards_text_ranges_and_unjustified_boundary_confidence() {
         assert_eq!(result.unwrap_err().code, "invalid_timing", "{name}");
         assert_eq!(events.last().unwrap()["error"]["code"], "invalid_input");
     }
+}
+
+#[test]
+fn passage_voice_replacement_keeps_other_take_and_exports_exact_timeline() {
+    let mut f = Fixture::new("diagnostic", "One.", "en", "tone");
+    let first_render = f.prepared();
+    let (first_take, _) = f.synth(&first_render);
+    let mut script = f.get(&f.script);
+    let assignment_ref: ArtifactRef =
+        serde_json::from_value(script["voice_assignment"].clone()).unwrap();
+    let mut assignment = f.get(&assignment_ref);
+    let library_ref: ArtifactRef =
+        serde_json::from_value(assignment["voice_library"].clone()).unwrap();
+    let mut library = f.get(&library_ref);
+    let mut voice = library["voices"][0].clone();
+    voice["voice_id"] = json!("replacement");
+    voice["preset_id"] = json!("second-test-preset");
+    library["voices"].as_array_mut().unwrap().push(voice);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let library_ref = store.put_json(&library).unwrap();
+    f.grants.push(library_ref.clone());
+    assignment["voice_library"] = json!(library_ref);
+    let assignment_ref = store.put_json(&assignment).unwrap();
+    f.grants.push(assignment_ref.clone());
+    script["voice_assignment"] = json!(assignment_ref);
+    let mut second = script["utterances"][0].clone();
+    second["utterance_id"] = json!("u2");
+    second["voice_id"] = json!("replacement");
+    script["utterances"].as_array_mut().unwrap().push(second);
+    f.script = store.put_json(&script).unwrap();
+    f.grants.push(f.script.clone());
+    let retained_render = f.prepared();
+    assert_eq!(
+        f.get(&first_render)["settings"]["effective_key"],
+        f.get(&retained_render)["settings"]["effective_key"]
+    );
+    let (result, events) = f.run(
+        "voice.prepare",
+        json!({"script":f.script,"utterance_id":"u2"}),
+    );
+    result.unwrap();
+    let second_render = output(&events, "render_request");
+    assert_ne!(
+        f.get(&first_render)["settings"]["effective_key"],
+        f.get(&second_render)["settings"]["effective_key"]
+    );
+    let (second_take, _) = f.synth(&second_render);
+    let (result, events) = f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[first_take,second_take],"timings":[],"format":"wav"}),
+    );
+    result.unwrap();
+    let manifest = f.get(&output(&events, "export_manifest"));
+    let audio: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let mut reader =
+        hound::WavReader::new(std::io::Cursor::new(store.read(&audio).unwrap())).unwrap();
+    let exported: Vec<i16> = reader.samples::<i16>().map(|x| x.unwrap()).collect();
+    let mut expected = Vec::new();
+    for take in [first_take, second_take] {
+        let take = f.get(&take);
+        let audio: ArtifactRef = serde_json::from_value(take["audio"].clone()).unwrap();
+        let mut reader =
+            hound::WavReader::new(std::io::Cursor::new(store.read(&audio).unwrap())).unwrap();
+        expected.extend(reader.samples::<i16>().map(|x| x.unwrap()));
+        expected.resize(expected.len() + 22050 * 50 / 1000, 0);
+    }
+    assert_eq!(exported, expected);
+}
+
+#[test]
+fn suggestion_distributes_compatible_voices_and_reserves_narrator() {
+    let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+    let script = f.get(&f.script);
+    let assignment = f.get(&serde_json::from_value(script["voice_assignment"].clone()).unwrap());
+    let library_ref: ArtifactRef =
+        serde_json::from_value(assignment["voice_library"].clone()).unwrap();
+    let mut library = f.get(&library_ref);
+    for (id, language) in [
+        ("character-1", "en-GB"),
+        ("french", "fr"),
+        ("character-2", "en"),
+    ] {
+        let mut voice = library["voices"][0].clone();
+        voice["voice_id"] = json!(id);
+        voice["language"] = json!(language);
+        library["voices"].as_array_mut().unwrap().push(voice);
+    }
+    let mut cast = f.get(&serde_json::from_value(assignment["cast_candidates"].clone()).unwrap());
+    cast["candidates"] = json!([{"candidate_id":"z"},{"candidate_id":"a"},{"candidate_id":"m"}]);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let library_ref = store.put_json(&library).unwrap();
+    let cast_ref = store.put_json(&cast).unwrap();
+    f.grants.extend([library_ref.clone(), cast_ref.clone()]);
+    let (result, events) = f.run(
+        "voice.suggest",
+        json!({"cast_candidates":cast_ref,"voice_library":library_ref}),
+    );
+    result.unwrap();
+    let suggestion = f.get(&output(&events, "voice_assignment"));
+    assert_eq!(suggestion["narrator_voice_id"], "v");
+    assert_eq!(
+        suggestion["assignments"],
+        json!([
+            {"speaker_kind":"candidate","candidate_id":"a","voice_id":"character-1"},
+            {"speaker_kind":"candidate","candidate_id":"m","voice_id":"character-2"},
+            {"speaker_kind":"candidate","candidate_id":"z","voice_id":"character-1"}
+        ])
+    );
+    f.profile.adapter_version = LEGACY_VERSION.into();
+    let (result, events) = f.run(
+        "voice.suggest",
+        json!({"cast_candidates":cast_ref,"voice_library":library_ref}),
+    );
+    result.unwrap();
+    let legacy = f.get(&output(&events, "voice_assignment"));
+    assert_eq!(legacy["assignments"][0]["candidate_id"], "z");
+    assert!(legacy["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["voice_id"] == "v"));
+}
+
+#[test]
+fn duplicate_script_ids_and_bounded_export_fail_before_publication() {
+    let mut f = Fixture::new("diagnostic", "A sentence.", "en", "tone");
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    let invocation = Invocation {
+        execution_id: "bounded-export".into(),
+        attempt_id: "attempt".into(),
+        request: Request {
+            operation_id: "voice.export".into(),
+            operation_version: 1,
+            payload: json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
+            input_artifacts: f.grants.clone(),
+            required_features: vec![],
+            execution_profile: f.profile.clone(),
+        },
+    };
+    let mut events = Vec::new();
+    let failure = execute(
+        &invocation,
+        f.dir.path(),
+        Limits {
+            max_audio_frames: 100,
+            ..Default::default()
+        },
+        |e| events.push(e),
+    )
+    .unwrap_err();
+    assert_eq!(failure.code, "limit_exceeded");
+    assert!(!events.iter().any(|e| e["type"] == "artifact"));
+    let mut script = f.get(&f.script);
+    let duplicate = script["utterances"][0].clone();
+    script["utterances"].as_array_mut().unwrap().push(duplicate);
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    f.script = store.put_json(&script).unwrap();
+    f.grants.push(f.script.clone());
+    assert_eq!(
+        f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"})
+        )
+        .0
+        .unwrap_err()
+        .code,
+        "invalid_request"
+    );
+}
+
+#[test]
+fn legacy_profile_preserves_realization_and_take_export_across_upgrade() {
+    let mut f = Fixture::new("diagnostic", "Legacy unchanged.", "en", "tone");
+    f.profile.adapter_version = LEGACY_VERSION.into();
+    let render = f.prepared();
+    let rendered = f.get(&render);
+    let map_ref: ArtifactRef =
+        serde_json::from_value(rendered["realized_text_map"].clone()).unwrap();
+    assert_eq!(
+        f.get(&map_ref)["realization_version"],
+        "diagnostic-typography-v1"
+    );
+    let (take, _) = f.synth(&render);
+    f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
+    )
+    .0
+    .unwrap();
+    assert!(describe()["operations"][0]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["adapter_version"] == LEGACY_VERSION));
+    f.profile.adapter_version = VERSION.into();
+    let current = f.prepared();
+    assert_ne!(
+        rendered["settings"]["effective_key"],
+        f.get(&current)["settings"]["effective_key"]
+    );
+}
+
+#[test]
+#[ignore = "Actual twenty neural EN/FR preset runs; requires pinned models and runtime"]
+fn actual_supertonic_all_presets_en_fr() {
+    let output_dir = std::env::var("VOICE_SMOKE_OUTPUT").unwrap_or_else(|_| "smoke-output".into());
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let mut report = vec![];
+    for (language, text) in [
+        ("en", "The morning light fell across the open book."),
+        ("fr", "La lumière du matin éclairait les pages du livre."),
+    ] {
+        let mut f = Fixture::neural(text, language);
+        for preset in 0..10 {
+            let mut script = f.get(&f.script);
+            let assignment_ref: ArtifactRef =
+                serde_json::from_value(script["voice_assignment"].clone()).unwrap();
+            let mut assignment = f.get(&assignment_ref);
+            let library_ref: ArtifactRef =
+                serde_json::from_value(assignment["voice_library"].clone()).unwrap();
+            let mut library = f.get(&library_ref);
+            library["voices"][0]["preset_id"] = json!(preset.to_string());
+            let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+            let library_ref = store.put_json(&library).unwrap();
+            f.grants.push(library_ref.clone());
+            assignment["voice_library"] = json!(library_ref);
+            let assignment_ref = store.put_json(&assignment).unwrap();
+            f.grants.push(assignment_ref.clone());
+            script["voice_assignment"] = json!(assignment_ref);
+            f.script = store.put_json(&script).unwrap();
+            f.grants.push(f.script.clone());
+            let render = f.prepared();
+            let started = std::time::Instant::now();
+            let (take, events) = f.synth(&render);
+            let elapsed = started.elapsed().as_millis();
+            let take = f.get(&take);
+            let audio: ArtifactRef = serde_json::from_value(take["audio"].clone()).unwrap();
+            let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+            let wav = store.read(&audio).unwrap();
+            let mut reader = hound::WavReader::new(std::io::Cursor::new(&wav)).unwrap();
+            let pcm = reader
+                .samples::<i16>()
+                .map(|x| x.unwrap())
+                .collect::<Vec<_>>();
+            let measurements = measure_audio(&pcm, reader.spec().sample_rate).unwrap();
+            assert!(measurements.duration_seconds > 0.5 && measurements.duration_seconds < 60.0);
+            let chunks = events
+                .iter()
+                .filter(|e| e["type"] == "audio_chunk")
+                .flat_map(|e| {
+                    store
+                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chunks,
+                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
+            );
+            std::fs::write(
+                std::path::Path::new(&output_dir).join(format!("preset-{preset}-{language}.wav")),
+                wav,
+            )
+            .unwrap();
+            report.push(json!({"language":language,"preset_id":preset.to_string(),"text":text,"measurements":measurements,"synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+        }
+        wb_voice_release_models();
+    }
+    std::fs::write(
+        std::path::Path::new(&output_dir).join("all-presets-smoke.json"),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
 }

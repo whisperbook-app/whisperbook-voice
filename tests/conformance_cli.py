@@ -15,7 +15,7 @@ for lang in ['en','fr']:
  with tempfile.TemporaryDirectory() as temp:
   store=pathlib.Path(temp);shutil.copytree(fixture/'objects',store/'objects')
   grants=manifest['invocation']['request']['input_artifacts'][:]
-  profile={'profile_id':'diagnostic-v1','adapter_id':'whisperbook-voice','adapter_version':'0.1.0','model_assets':[],'settings':{}}
+  profile={'profile_id':'diagnostic-v1','adapter_id':'whisperbook-voice','adapter_version':'1.0.0','model_assets':[],'settings':{}}
   def execute(op,payload,fail=False):
    global checks
    invocation={'execution_id':'verify-'+lang,'attempt_id':'a-'+str(checks),'request':{'operation_id':op,'operation_version':1,'payload':payload,'input_artifacts':grants[:],'required_features':['diagnostic.audio'],'execution_profile':profile}}

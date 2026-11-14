@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 0.1.0 (MIT). Implements the five v1
+Independent Rust Voice processor, version 1.0.0 (MIT). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -24,7 +24,7 @@ existing unequal bytes or symlink objects are rejected.
 
 | Operation | Payload | Behavior |
 | --- | --- | --- |
-| `voice.suggest` | `{cast_candidates,voice_library}` | Stable first-library-voice proposal; no personality or quality inference. |
+| `voice.suggest` | `{cast_candidates,voice_library}` | Stable compatible-voice rotation by candidate ID; first library voice reserved for narrator. |
 | `voice.prepare` | `{script,utterance_id}` | Verify frozen text/range/voice/assets; produce RenderRequest and intended RealizedTextMap. |
 | `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; emit committed PCM chunks and a fresh TakeManifest with WAV audio. |
 | `voice.timing` | `{take,render_request}` | Exact utterance bounds for a conservatively detected single sentence; typed unsupported for multiple sentences. |
@@ -32,7 +32,7 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"0.1.0"`. All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.0.0"`. All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -75,7 +75,8 @@ is the actual model speed control. Explicit settings are retained in the render
 alongside resolved defaults. Steps, speed, seed, language, speaker, assets,
 runtime bytes and regeneration variant all participate in synthesis identity.
 EN/FR typography normalization replaces curly quotes, apostrophes, ellipses and
-nonbreaking whitespace for native engines, with per-character half-open UTF-8
+nonbreaking/line whitespace, and removes soft hyphens, zero-width spaces and BOMs
+for native engines, with per-character half-open UTF-8
 reading-block and submitted-engine-text ranges. Diagnostic text stays verbatim.
 Maps describe intended input text, never observed spoken words. macOS speech
 control markup `[[...]]` is rejected.
@@ -172,7 +173,8 @@ logs to stderr. The host-local descriptors contain paths; they are never stored
 in portable artifacts. The engine is monitored for cancellation, deadline
 (default 120 s), and bounded output. Registration is an adapter boundary; no
 particular ONNX model is bundled or claimed tested. The protocol test uses a
-compiled synthetic silent fixture, explicitly not speech-quality evidence.
+compiled synthetic audio fixture and an explicitly silent failure case, neither
+is speech-quality evidence.
 
 ## Identity and timelines
 
@@ -262,3 +264,57 @@ publication uses kernel `renameat2(RENAME_NOREPLACE)` because app-data SELinux c
 forbid hard links; unsupported kernels fail safely without replacing objects.
 Wire errors use the normative category enum and preserve the precise internal
 reason as a message prefix.
+
+## Signal checks and host retries
+
+Synthesis measures the exact final PCM: duration, normalized peak/RMS, fraction
+of samples at or below magnitude 32 (approximately -60 dBFS), and fraction at or
+above magnitude 32760. Integer magnitudes widen before absolute value so negative
+full scale is safe. Neural non-finite samples fail before conversion; finite
+out-of-range float samples saturate, and published PCM is measured afterwards.
+No gain, trimming or silence removal changes the emitted timeline.
+
+Non-diagnostic speech below 50 ms or with peak magnitude at most 3 fails before
+any chunk/take publication. The existing wire category is `unavailable`,
+`retryable:true`, and the precise message starts `audio_quality:`. These are
+conservative signal guards, not a phonetic or intelligibility assessment.
+`quality_observations` contains measured values under `audio_signal_measurements`.
+More than 98% silence or 1% near-full-scale samples emits `mostly_silent_audio`
+or `near_full_scale_audio`; a broad duration screen outside 1–100 alphanumeric
+characters/second for at least 20 characters emits `implausible_duration`.
+These warnings identify takes for review; the artifact bytes remain available.
+The host owns adoption policy: retry a flagged/failed utterance once with an
+explicit new regeneration variant and retain a visible failure if the retry
+is still flagged. Voice never hides a retry, alters a seed or claims acceptable
+narration quality. Default frame limits allow ten minutes at 44.1 kHz; hosts
+can set stricter budgets. Export checks its aggregate frame budget before
+appending any take or pause.
+
+`voice.suggest` sorts immutable candidate IDs and rotates through compatible
+voices from the frozen library, reserving its first voice for the narrator when
+alternatives exist. Compatibility uses engine, primary EN/FR language tag and
+exact model assets. More candidates than distinct presets reuse voices. This
+is a stable proposal, not personality or gender inference; the host freezes
+accepted assignments. A passage voice replacement changes only that passage's
+effective speech work; unaffected takes remain reusable in ordered exports.
+
+## Existing book profiles
+
+The 1.0.0 runtime explicitly accepts and advertises both `adapter_version:1.0.0`
+and the legacy `0.1.0` execution profiles. A started book keeps its pinned
+profile. Legacy preparation retains the original typography-v1 transformations
+(including soft hyphens, zero-width characters and the original apostrophe
+handling); legacy suggestions retain the original input-order, first-voice
+proposal. Current profiles use typography-v2 and compatible voice rotation.
+Switching a book to the new profile is a host/user choice, not a silent runtime
+migration. Frozen legacy renders and exact PCM takes remain usable with their
+original profile and effective synthesis identity. The completion provenance
+reports the actual runtime version separately from the requested pinned profile.
+Signal guards may reject corrupt or unusable new output but never rewrite
+previously selected audio.
+
+To run real model coverage across all ten presets in both EN and FR, use the
+same explicit asset/runtime environment as the neural smoke above and select
+`actual_supertonic_all_presets_en_fr -- --ignored`. The test writes twenty WAVs
+and `all-presets-smoke.json` with signal measurements, elapsed synthesis time
+and exact chunk/WAV parity. It makes no subjective quality claim.
