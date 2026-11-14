@@ -41,10 +41,11 @@ pub(super) fn options(p: &ExecutionProfile) -> Result<Options> {
             "seed",
             "voice_binding_version",
             "variant_id",
+            "text_normalization",
         ]
         .contains(&k.as_str())
     }) {
-        return Err(err("unsupported_settings", "Supertonic settings: sample_rate, num_steps, num_threads, speed, seed, voice_binding_version, variant_id"));
+        return Err(err("unsupported_settings", "Supertonic settings: sample_rate, num_steps, num_threads, speed, seed, voice_binding_version, variant_id, text_normalization"));
     }
     let integer = |key: &str, default: i64, min: i64, max: i64| -> Result<i32> {
         let v = m
@@ -221,7 +222,7 @@ pub fn install(
     tmp.persist(&config_path).map_err(|e| io(e.error))?;
     config(&store)?;
     Ok(
-        json!({"pack_id":PACK_ID,"model_assets":assets(),"profile":{"profile_id":PROFILE,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":assets(),"settings":{"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42}},"license":pack["license"]}),
+        json!({"pack_id":PACK_ID,"model_assets":assets(),"profile":{"profile_id":PROFILE,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":assets(),"settings":{"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE}},"license":pack["license"]}),
     )
 }
 

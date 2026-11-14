@@ -1,4 +1,6 @@
 //! Artifact-scoped Voice v1 processor. JSON DTOs are intentionally independent of sibling runtimes.
+pub mod piper;
+pub mod reading;
 pub mod supertonic;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,10 +20,12 @@ use std::{
 pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LEGACY_VERSION: &str = "0.1.0";
+pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
 #[no_mangle]
 pub extern "C" fn wb_voice_release_models() {
     let _ = supertonic::release_models();
+    let _ = piper::release_models();
 }
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Serialize)]
@@ -360,10 +364,11 @@ pub fn describe() -> Value {
     let profile = |id: &str| json!({"profile_id":id,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":[],"settings":{}});
     let operations=[("voice.suggest",vec!["cast_candidates","voice_library"],vec!["voice_assignment"]),("voice.prepare",vec!["script"],vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["render_request"],vec!["take","audio_bytes"]),("voice.timing",vec!["take","render_request"],vec!["timing"]),("voice.export",vec!["script","take","timing"],vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,inputs,outputs)|{
   let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":[1]});
-  let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42});
+  let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE});
   let mut profiles=vec![neural,profile("diagnostic-v1")];if cfg!(target_os="macos"){profiles.push(profile("system-say-v1"));}profiles.push(profile("external-native-v1"));
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
-  let legacy=profiles.iter().cloned().map(|mut p|{p["adapter_version"]=json!(LEGACY_VERSION);p}).collect::<Vec<_>>();profiles.extend(legacy);
+  let prior=profiles.iter().flat_map(|p|[LEGACY_VERSION,TYPOGRAPHY_VERSION].map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p["settings"].as_object_mut().unwrap().remove("text_normalization");p})).collect::<Vec<_>>();profiles.extend(prior);
+  let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
   json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
     json!({"wire_version":"1.0.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
@@ -385,6 +390,7 @@ fn normalize_revision(
         "diagnostic",
         "android-system-tts",
         "supertonic3",
+        "piper-vits",
     ]
     .contains(&engine)
     {
@@ -417,9 +423,12 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .settings
         .as_object()
         .ok_or_else(|| err("invalid_request", "settings must be object"))?;
-    let neural = p.profile_id == supertonic::PROFILE;
-    if neural {
+    reading_enabled(p)?;
+    let neural = [supertonic::PROFILE, piper::PROFILE].contains(&p.profile_id.as_str());
+    if p.profile_id == supertonic::PROFILE {
         supertonic::options(p)?;
+    } else if p.profile_id == piper::PROFILE {
+        piper::options(p)?;
     } else if m.keys().any(|k| {
         ![
             "sample_rate",
@@ -428,6 +437,7 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
             "variant_id",
             "platform_voice_fingerprint",
             "system_engine_version",
+            "text_normalization",
         ]
         .contains(&k.as_str())
     }) {
@@ -474,6 +484,13 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .to_owned();
     Ok((rate, speed, binding, variant))
 }
+fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
+    match p.settings.get("text_normalization") {
+        None => Ok(false),
+        Some(value) if p.adapter_version == VERSION && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 policy")),
+    }
+}
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
     match p.profile_id.as_str() {
         "diagnostic-v1" => Ok("diagnostic"),
@@ -485,6 +502,7 @@ fn engine(p: &ExecutionProfile) -> Result<&'static str> {
         }
         "external-native-v1" => Ok("external-native"),
         supertonic::PROFILE => Ok("supertonic3"),
+        piper::PROFILE if p.adapter_version == VERSION => Ok("piper-vits"),
         "android-system-tts-v1" => Ok("android-system-tts"),
         _ => Err(err("unsupported_profile", "Unknown execution profile")),
     }
@@ -620,6 +638,7 @@ fn profile_hash(store: &Store, p: &ExecutionProfile) -> Result<String> {
             c
         }
         "supertonic3" => supertonic::identity(store, p)?,
+        "piper-vits" => piper::identity(store, p)?,
         _ => json!({"diagnostic_version":1}),
     };
     Ok(sha(&canonical(&json!({"profile":p,"source":source}))?))
@@ -848,6 +867,27 @@ fn prepare(
             ));
         }
     }
+    if e == "piper-vits" {
+        piper::validate_assets(profile)?;
+        if language != "fr"
+            || !piper::pack()["voices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["preset_id"] == voice["preset_id"])
+        {
+            return Err(err(
+                "unsupported_voice",
+                "Piper requires French and preset siwis or tom",
+            ));
+        }
+        if text.len() > 4096 || text.contains('\0') {
+            return Err(err(
+                "limit_exceeded",
+                "Piper source utterance must be at most 4096 UTF-8 bytes without NUL",
+            ));
+        }
+    }
     if e == "external-native" {
         let cfg = external_config(store)?;
         if !a(&cfg, "languages")?.contains(&json!(language))
@@ -871,9 +911,22 @@ fn prepare(
             ));
         }
     }
-    let (engine_text, segments) = normalize_revision(text, e, start, legacy)?;
-    let realization = if legacy { 1 } else { 2 };
-    let map=store.put_json(&artifact("realized_text_map",json!({"script":p["script"],"utterance_id":id,"engine_text":engine_text,"segments":segments,"realization_version":format!("{e}-typography-v{realization}")})))?;
+    let (engine_text, segments, realization) = if reading_enabled(profile)? {
+        let normalized = reading::normalize(text, language, start, e)?;
+        (
+            normalized.text,
+            normalized.segments,
+            reading::PROFILE.to_owned(),
+        )
+    } else {
+        let (text, segments) = normalize_revision(text, e, start, legacy)?;
+        (
+            text,
+            segments,
+            format!("{e}-typography-v{}", if legacy { 1 } else { 2 }),
+        )
+    };
+    let map=store.put_json(&artifact("realized_text_map",json!({"script":p["script"],"utterance_id":id,"engine_text":engine_text,"segments":segments,"realization_version":realization})))?;
     let mut resolved_settings = profile.settings.clone();
     let resolved = resolved_settings.as_object_mut().unwrap();
     resolved.remove("variant_id");
@@ -891,6 +944,15 @@ fn prepare(
             .or_insert(json!(options.threads));
         resolved.entry("speed").or_insert(json!(1.0));
         resolved.entry("seed").or_insert(json!(options.seed));
+    } else if e == "piper-vits" {
+        let options = piper::options(profile)?;
+        resolved
+            .entry("num_threads")
+            .or_insert(json!(options.threads));
+        resolved.entry("speed").or_insert(json!(1.0));
+        resolved
+            .entry("output_resampler")
+            .or_insert(json!(piper::RESAMPLER));
     } else {
         resolved.insert("rate_wpm".into(), json!(speed));
     }
@@ -1052,7 +1114,7 @@ fn synth_pcm(
     let e = engine(profile)?;
     if r["engine_id"] != e
         || r["settings"]["sample_rate"] != rate
-        || (e != "supertonic3" && r["settings"]["rate_wpm"] != speed)
+        || (!["supertonic3", "piper-vits"].contains(&e) && r["settings"]["rate_wpm"] != speed)
         || r["settings"]["voice_binding_version"] != settings(profile)?.2
         || r["settings"]["profile_hash"] != profile_hash(store, profile)?
     {
@@ -1068,6 +1130,7 @@ fn synth_pcm(
     limits.check()?;
     let pcm = match e {
         "supertonic3" => supertonic::synthesize(store, r, profile, limits)?,
+        "piper-vits" => piper::synthesize(store, r, profile, limits)?,
         "diagnostic" => {
             let frames = (rate as usize / 4).max(1);
             (0..frames)
@@ -1459,7 +1522,8 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![VERSION, LEGACY_VERSION].contains(&req.execution_profile.adapter_version.as_str())
+            || ![VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
+                .contains(&req.execution_profile.adapter_version.as_str())
         {
             return Err(err(
                 "unsupported_profile",
@@ -1528,6 +1592,33 @@ pub fn execute(
             }
             let diagnostic = req.execution_profile.profile_id == "diagnostic-v1";
             let mut quality = vec![];
+            if ["voice.prepare", "voice.synthesize"].contains(&req.operation_id.as_str())
+                && reading_enabled(&req.execution_profile)?
+            {
+                let render = if req.operation_id == "voice.prepare" {
+                    let render = output
+                        .iter()
+                        .find(|r| r.schema_id == "whisperbook.render_request")
+                        .unwrap();
+                    serde_json::from_slice::<Value>(&store.read_verified(render)?).map_err(io)?
+                } else {
+                    typed(&store, &req.payload["render_request"], "render_request")?
+                };
+                let script = typed(&store, &render["script"], "script")?;
+                let utterance = a(&script, "utterances")?
+                    .iter()
+                    .find(|u| u["utterance_id"] == render["utterance_id"])
+                    .unwrap();
+                quality.extend(
+                    reading::normalize(
+                        s(utterance, "text")?,
+                        s(&render, "language")?,
+                        utterance["range"]["start"].as_u64().unwrap() as usize,
+                        s(&render, "engine_id")?,
+                    )?
+                    .warnings,
+                );
+            }
             if req.operation_id == "voice.synthesize" {
                 if let Some(audio) = output.iter().find(|r| r.media_type == "audio/wav") {
                     let (pcm, rate) = decode_wav(&store.read_verified(audio)?)?;

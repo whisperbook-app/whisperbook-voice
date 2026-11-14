@@ -52,6 +52,57 @@ impl Fixture {
         f.grants.push(f.script.clone());
         f
     }
+    fn piper(text: &str, preset: &str) -> Self {
+        let mut f = Self::new("piper-vits", text, "fr", preset);
+        let archives = std::env::var("VOICE_PIPER_ARCHIVES").expect("set VOICE_PIPER_ARCHIVES");
+        let runtime = std::env::var("VOICE_PIPER_RUNTIME").expect("set VOICE_PIPER_RUNTIME");
+        let dependency =
+            std::env::var("VOICE_PIPER_DEPENDENCY").expect("set VOICE_PIPER_DEPENDENCY");
+        let installed = piper::install(
+            f.dir.path(),
+            archives.as_ref(),
+            runtime.as_ref(),
+            &[dependency.into()],
+        )
+        .unwrap();
+        f.profile = serde_json::from_value(installed["profile"].clone()).unwrap();
+        f.grants.extend(piper::assets());
+        f.rewrite_piper(text, preset);
+        f
+    }
+    fn rewrite_piper(&mut self, text: &str, preset: &str) {
+        let mut script = self.get(&self.script);
+        let mut reading =
+            self.get(&serde_json::from_value(script["reading_book"].clone()).unwrap());
+        reading["blocks"][0]["text"] = json!(text);
+        let mut assignment =
+            self.get(&serde_json::from_value(script["voice_assignment"].clone()).unwrap());
+        let mut library =
+            self.get(&serde_json::from_value(assignment["voice_library"].clone()).unwrap());
+        library["voices"][0]["preset_id"] = json!(preset);
+        library["voices"][0]["model_assets"] = json!(piper::assets());
+        library["voices"][0]["license"] = piper::pack()["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["preset_id"] == preset)
+            .unwrap()["license"]
+            .clone();
+        let store = Store::new(self.dir.path(), self.grants.clone()).unwrap();
+        let reading = store.put_json(&reading).unwrap();
+        self.grants.push(reading.clone());
+        let library = store.put_json(&library).unwrap();
+        self.grants.push(library.clone());
+        assignment["voice_library"] = json!(library);
+        let assignment = store.put_json(&assignment).unwrap();
+        self.grants.push(assignment.clone());
+        script["reading_book"] = json!(reading);
+        script["voice_assignment"] = json!(assignment);
+        script["utterances"][0]["text"] = json!(text);
+        script["utterances"][0]["range"]["end"] = json!(text.len());
+        self.script = store.put_json(&script).unwrap();
+        self.grants.push(self.script.clone());
+    }
     fn new(engine: &str, text: &str, language: &str, preset: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path(), vec![]).unwrap();
@@ -1246,6 +1297,157 @@ fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
     }
     std::fs::write(
         std::path::Path::new(&output_dir).join("abbreviation-decimal-roundtrip.json"),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reading_normalization_is_explicit_versioned_and_flags_opaque_tokens() {
+    let text = "Mme. Martin a lu 12 400 pages en 2026. ID 007";
+    let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
+    f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
+    let (result, events) = f.run(
+        "voice.prepare",
+        json!({"script":f.script,"utterance_id":"u"}),
+    );
+    result.unwrap();
+    let render = f.get(&output(&events, "render_request"));
+    assert_eq!(
+        render["engine_text"],
+        "madame Martin a lu douze mille quatre cents pages en deux mille vingt-six. ID 007"
+    );
+    let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+    assert_eq!(map["realization_version"], reading::PROFILE);
+    assert!(events.last().unwrap()["result"]["quality_observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["code"] == "ambiguous_numeric_text"));
+    for version in [LEGACY_VERSION, TYPOGRAPHY_VERSION] {
+        f.profile.adapter_version = version.into();
+        assert_eq!(
+            f.run(
+                "voice.prepare",
+                json!({"script":f.script,"utterance_id":"u"})
+            )
+            .0
+            .unwrap_err()
+            .code,
+            "unsupported_settings"
+        );
+        f.profile
+            .settings
+            .as_object_mut()
+            .unwrap()
+            .remove("text_normalization");
+        let render = f.prepared();
+        assert_eq!(f.get(&render)["engine_text"], text);
+        f.profile.settings["text_normalization"] = json!(reading::PROFILE);
+    }
+}
+
+#[test]
+#[ignore = "Actual French Piper Siwis/Tom and optional simultaneous Supertonic native model smoke"]
+fn actual_piper_reading_profile_roundtrip() {
+    let output_dir = std::env::var("VOICE_SMOKE_OUTPUT").unwrap_or_else(|_| "smoke-output".into());
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let mut english = std::env::var_os("VOICE_NEURAL_MODELS")
+        .map(|_| Fixture::neural("Dr. Jones has 12,400 pages in 2026.", "en"));
+    if let Some(f) = english.as_mut() {
+        f.profile.settings["text_normalization"] = json!(reading::PROFILE);
+        let render = f.prepared();
+        assert_eq!(
+            f.get(&render)["engine_text"],
+            "Doctor Jones has twelve thousand four hundred pages in two thousand twenty-six."
+        );
+        f.synth(&render);
+    }
+    let mut f = Fixture::piper("Mme. Martin a lu 12 400 pages en 2026.", "siwis");
+    let mut report = vec![];
+    for preset in ["siwis", "tom"] {
+        for (case, text) in [
+            ("year-thousands", "Mme. Martin a lu 12 400 pages en 2026."),
+            ("decimal-percent", "La masse vaut 4,5 kg, soit 27 %."),
+            (
+                "years",
+                "La première édition date de 1815 et la suivante de 1969.",
+            ),
+        ] {
+            f.rewrite_piper(text, preset);
+            let started = std::time::Instant::now();
+            let render = f.prepared();
+            let rendered = f.get(&render);
+            assert!(!rendered["engine_text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .any(|c| c.is_ascii_digit()));
+            assert_eq!(rendered["settings"]["output_resampler"], piper::RESAMPLER);
+            let (take, events) = f.synth(&render);
+            let elapsed = started.elapsed().as_millis();
+            let take_json = f.get(&take);
+            let (result, timing_events) =
+                f.run("voice.timing", json!({"take":take,"render_request":render}));
+            result.unwrap();
+            let timing = output(&timing_events, "timing");
+            let (result, exports) = f.run(
+                "voice.export",
+                json!({"script":f.script,"takes":[take],"timings":[timing],"format":"wav"}),
+            );
+            result.unwrap();
+            let manifest = f.get(&output(&exports, "export_manifest"));
+            let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+            let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+            let bytes = store.read(&audio).unwrap();
+            let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(reader.spec().sample_rate, 44100);
+            let pcm = reader
+                .samples::<i16>()
+                .map(|x| x.unwrap())
+                .collect::<Vec<_>>();
+            let measured = measure_audio(&pcm, 44100).unwrap();
+            assert!(measured.duration_seconds > 0.2 && measured.duration_seconds < 60.0);
+            let chunks = events
+                .iter()
+                .filter(|e| e["type"] == "audio_chunk")
+                .flat_map(|e| {
+                    store
+                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chunks,
+                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
+            );
+            let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
+            let mut reader =
+                hound::WavReader::new(std::io::Cursor::new(store.read(&exported).unwrap()))
+                    .unwrap();
+            let exported = reader
+                .samples::<i16>()
+                .map(|x| x.unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = pcm.clone();
+            expected.resize(expected.len() + 44100 * 50 / 1000, 0);
+            assert_eq!(exported, expected);
+            std::fs::write(
+                std::path::Path::new(&output_dir).join(format!("piper-{preset}-{case}.wav")),
+                bytes,
+            )
+            .unwrap();
+            report.push(json!({"preset_id":preset,"source_text":text,"engine_text":rendered["engine_text"],"measurements":measured,"prepare_and_synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"simultaneous_supertonic_loaded":english.is_some(),"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+        }
+    }
+    wb_voice_release_models();
+    // Reuse a persisted SHA-keyed staged archive after an idle engine release.
+    f.rewrite_piper("Une reprise après libération du modèle.", "siwis");
+    let render = f.prepared();
+    f.synth(&render);
+    wb_voice_release_models();
+    std::fs::write(
+        std::path::Path::new(&output_dir).join("piper-reading-roundtrip.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();

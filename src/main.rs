@@ -15,6 +15,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", whisperbook_voice::supertonic::pack());
         return Ok(());
     }
+    if args == ["piper-fr-pack"] {
+        println!("{}", whisperbook_voice::piper::pack());
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("install-piper-fr") {
+        if args.len() < 9
+            || args[1] != "--store"
+            || args[3] != "--archives"
+            || args[5] != "--runtime"
+            || (args.len() - 7) % 2 != 0
+        {
+            return Err("usage: install-piper-fr --store PATH --archives DIRECTORY --runtime PIPER_C_API_LIBRARY --dependency ONNX_RUNTIME [--dependency LIBRARY]".into());
+        }
+        let mut dependencies = vec![];
+        for pair in args[7..].chunks(2) {
+            if pair[0] != "--dependency" {
+                return Err("Expected --dependency LIBRARY".into());
+            }
+            dependencies.push(std::path::PathBuf::from(&pair[1]));
+        }
+        println!(
+            "{}",
+            whisperbook_voice::piper::install(
+                args[2].as_ref(),
+                args[4].as_ref(),
+                args[6].as_ref(),
+                &dependencies
+            )?
+        );
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("install-supertonic3") {
         if args.len() < 9
             || args[1] != "--store"

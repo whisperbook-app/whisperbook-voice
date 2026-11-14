@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.0.0 (MIT). Implements the five v1
+Independent Rust Voice processor, version 1.1.0 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -32,7 +32,7 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.0.0"`. All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.1.0"`. All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -300,8 +300,8 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
-The 1.0.0 runtime explicitly accepts and advertises both `adapter_version:1.0.0`
-and the legacy `0.1.0` execution profiles. A started book keeps its pinned
+The 1.1.0 runtime explicitly accepts and advertises `adapter_version:1.1.0`,
+`1.0.0`, and legacy `0.1.0` execution profiles for their supported engines. A started book keeps its pinned
 profile. Legacy preparation retains the original typography-v1 transformations
 (including soft hyphens, zero-width characters and the original apostrophe
 handling); legacy suggestions retain the original input-order, first-voice
@@ -318,3 +318,93 @@ same explicit asset/runtime environment as the neural smoke above and select
 `actual_supertonic_all_presets_en_fr -- --ignored`. The test writes twenty WAVs
 and `all-presets-smoke.json` with signal measurements, elapsed synthesis time
 and exact chunk/WAV parity. It makes no subjective quality claim.
+
+## Explicit EN/FR reading normalization
+
+Voice 1.1.0 speech profiles may opt into
+`settings.text_normalization:"enfr-reading-v1"`. The setting is explicit and
+participates in profile/effective identity. Profiles 0.1.0 and 1.0.0 reject it
+and retain their previous typography behavior; 1.1.0 without the setting also
+keeps typography-v2. Diagnostic input stays verbatim and rejects the setting.
+
+The reading policy expands bounded unsigned 64-bit integers and signed forms,
+years as cardinals, English comma-grouped thousands, EN/FR space/NBSP/thin-space
+groups, decimal fractions digit by digit, and percentages. French comma
+decimals and unambiguous decimal periods use `virgule`; English uses `point`.
+French includes `cent/cents`, `quatre-vingt/quatre-vingts`, `mille` and plural
+scale nouns. For example `12 400 en 2026` becomes
+`douze mille quatre cents en deux mille vingt-six`. Common titles include
+EN Mr/Mrs/Ms/Dr/Prof and FR M./Mme/Mmes/Mlle/Mlles/Dr/Pr/Prof.
+
+Numeric dates, times, IDs, leading zeros, ranges, overflow, unsupported forms
+and ambiguous French `12.400` remain verbatim and emit
+`ambiguous_numeric_text` in existing quality observations. Ambiguous abbreviations
+such as `St.` remain unchanged with `ambiguous_abbreviation`. This is intended
+reading text, not proof of what a model spoke. A whole expansion maps its whole
+original UTF-8 range to the whole engine-text range; digit-to-sample alignment
+is never manufactured.
+
+## French Piper voices
+
+`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0) uses the pinned Siwis
+and Tom converted Piper archives in
+[the descriptor](models/piper-fr-siwis-tom-v1.json). Presets `siwis` and `tom`
+each use native speaker ID 0. Both exact archive references are required in the
+profile, voice binding and invocation grants. The model cards are preserved as
+[PIPER-SIWIS-MODEL-CARD](models/PIPER-SIWIS-MODEL-CARD) and
+[PIPER-TOM-MODEL-CARD](models/PIPER-TOM-MODEL-CARD); they respectively report
+CC-BY-4.0 and AGPLv3 dataset/model provenance. No permissive-weight assumption
+is made for either voice.
+
+Piper requires a separately loaded sherpa-onnx **1.13.8** C API: that runtime
+contains the eSpeak phonemizer which sherpa 2.0.1 no longer provides for raw
+Piper text. Supertonic keeps its 2.0.1 ABI and runtime. Each bridge compiles
+against its own vendored header and each dynamic library loads locally; the
+legacy C API can be named `libsherpa-onnx-piper.so` on Android alongside the
+current Supertonic C API and shared ONNX Runtime. Exact source/runtime pins and
+notices are in [native/piper-sources.json](native/piper-sources.json), including
+the embedded GPL-3.0-or-later eSpeak component and MIT phonemizer wrapper.
+The legacy runtime is not described as Apache-only.
+
+```sh
+target/release/whisperbook-voice piper-fr-pack
+target/release/whisperbook-voice install-piper-fr \
+  --store /host/artifacts --archives /host/piper-archives \
+  --runtime /host/runtime/libsherpa-onnx-piper.dylib \
+  --dependency /host/runtime/libonnxruntime.dylib
+```
+
+The installer accepts the two official archive filenames from the descriptor,
+verifies their exact bytes and writes host-only `STORE/profiles/piper-fr-v1.json`
+with runtime version 1.13.8 and the same pinned `library`/`runtime_files` shape as
+the Supertonic host configuration. Provisioning is explicit; synthesis never
+downloads models. An archive remains one granted immutable model asset. Voice
+extracts to a private temporary directory, allowing only the pinned interior
+files and directories, checking every file length/digest, rejecting traversal,
+links, duplicates and special entries, and bounding member count and expanded
+bytes. A SHA-keyed staged directory is published atomically and verified before
+reuse. Idle model release keeps the verified disk cache for later startup.
+
+Piper settings are `sample_rate:44100`, `num_threads` (1–8, default 2), `speed`
+(0.5–2.0, default 1.0), `output_resampler:"linear-2x-v1"`, plus the existing
+voice binding/regeneration fields and explicit text normalization. Seed, steps
+and WPM settings are unsupported. VITS noise scales 0.667/0.8 and length scale
+1.0 are pinned private bridge parameters and included in source identity.
+A variant marks explicit regeneration; no unsupported RNG control is claimed.
+
+Tom produces native 44.1 kHz audio. Siwis produces native 22.05 kHz; before any
+publication, the versioned private 2× linear resampler retains each original
+sample at even positions, interpolates adjacent values at odd positions and
+repeats the final value to preserve duration. Both publish canonical mono
+44.1 kHz PCM16, so mixed-voice exports share one rate. Chunks equal the final
+postprocessed WAV exactly. This conversion is not a claim of added bandwidth
+or improved perceptual quality. A single serialized Piper engine protects the
+legacy phonemizer's global state across voice changes.
+
+The focused real-model test is `actual_piper_reading_profile_roundtrip`, supplied
+with `VOICE_PIPER_ARCHIVES`, `VOICE_PIPER_RUNTIME`, `VOICE_PIPER_DEPENDENCY` and
+`VOICE_SMOKE_OUTPUT`. It covers both voices, numbers/years/percentages, exact
+chunk/WAV and export/pause parity, timing, verified archive staging and reuse
+after idle release. Supplying the existing `VOICE_NEURAL_*` environment also
+keeps a Supertonic model loaded while both French voices run. These are host
+model checks; they do not establish app end-to-end behavior or intelligibility.

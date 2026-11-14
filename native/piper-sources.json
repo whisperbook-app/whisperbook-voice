@@ -1,0 +1,35 @@
+{
+  "sherpa_onnx": {
+    "version": "1.13.8",
+    "commit": "11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf",
+    "source_url": "https://github.com/k2-fsa/sherpa-onnx/tree/11afbd009a7f8c08f4bcf2fc1b265d0df4670fbf",
+    "header_sha256": "2a1b95084be8fd1deb3228fcad2fd3f7f0258b64582f7402281ec174c7b7f4ce",
+    "license": "Apache-2.0",
+    "notice": "SHERPA-ONNX-1.13.8-LICENSE",
+    "runtime_archives": [
+      {
+        "platform": "mac-arm64",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-arm64-shared-lib.tar.bz2",
+        "sha256": "ae77050cdae565496059d96f5ab33d77b397a0864282a4e4a26e3b3b3effb948"
+      },
+      {
+        "platform": "android",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-android.tar.bz2",
+        "sha256": "2ff63469a71cb6009aa2e3ed5f4a670f8abdcbe4bb9ffd23776afc792a6b4f44"
+      }
+    ]
+  },
+  "embedded_phonemizer": {
+    "source_url": "https://github.com/csukuangfj/piper-phonemize/tree/f3ff95afc03640bc1399e113e83361192a2fafb4",
+    "commit": "f3ff95afc03640bc1399e113e83361192a2fafb4",
+    "license": "MIT",
+    "notice": "PIPER-PHONEMIZE-LICENSE"
+  },
+  "espeak_ng": {
+    "source_url": "https://github.com/csukuangfj/espeak-ng/tree/7251208ee427ef87e94f39d0e99b15d287224ed6",
+    "commit": "7251208ee427ef87e94f39d0e99b15d287224ed6",
+    "license": "GPL-3.0-or-later",
+    "notice": "ESPEAK-NG-COPYING"
+  },
+  "note": "The legacy Piper runtime includes eSpeak; its runtime license provenance is not Apache-only. Model cards and archive interior digests are preserved under models/. No model or runtime binary is committed."
+}

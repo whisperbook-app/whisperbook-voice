@@ -7,7 +7,8 @@ binary=str(pathlib.Path(__file__).resolve().parents[1]/'target/debug/whisperbook
 schemas={p.relative_to(contracts/'schemas').as_posix():json.loads(p.read_text()) for p in (contracts/'schemas').rglob('*.schema.json')}
 registry=Registry().with_resources((s['$id'],Resource.from_contents(s)) for s in schemas.values())
 def validate(name,data):Draft202012Validator(schemas[name],registry=registry).validate(data)
-validate('capabilities.schema.json',json.loads(subprocess.check_output([binary,'describe'])))
+capabilities=json.loads(subprocess.check_output([binary,'describe']))
+validate('capabilities.schema.json',capabilities)
 checks=1
 for lang in ['en','fr']:
  fixture=contracts/'conformance'/lang
@@ -15,7 +16,7 @@ for lang in ['en','fr']:
  with tempfile.TemporaryDirectory() as temp:
   store=pathlib.Path(temp);shutil.copytree(fixture/'objects',store/'objects')
   grants=manifest['invocation']['request']['input_artifacts'][:]
-  profile={'profile_id':'diagnostic-v1','adapter_id':'whisperbook-voice','adapter_version':'1.0.0','model_assets':[],'settings':{}}
+  profile={'profile_id':'diagnostic-v1','adapter_id':'whisperbook-voice','adapter_version':capabilities['adapter_version'],'model_assets':[],'settings':{}}
   def execute(op,payload,fail=False):
    global checks
    invocation={'execution_id':'verify-'+lang,'attempt_id':'a-'+str(checks),'request':{'operation_id':op,'operation_version':1,'payload':payload,'input_artifacts':grants[:],'required_features':['diagnostic.audio'],'execution_profile':profile}}
