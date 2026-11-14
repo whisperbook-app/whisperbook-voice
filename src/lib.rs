@@ -1234,7 +1234,38 @@ fn single_sentence(text: &str) -> bool {
         c.is_whitespace() || ['"', '\'', '»', '”', '’', ')', ']', '}'].contains(&c)
     });
     let body = rest.trim_end_matches(['.', '!', '?', '…']);
-    !body.contains(['.', '!', '?', '…'])
+    let chars: Vec<_> = body.char_indices().collect();
+    for (i, (offset, c)) in chars.iter().enumerate() {
+        if !matches!(c, '.' | '!' | '?' | '…') {
+            continue;
+        }
+        if *c == '.' {
+            // Match the independent Cast adapter's EN/FR abbreviation and
+            // decimal exceptions without importing its implementation. These
+            // periods do not imply an internal sentence boundary.
+            let word = body[..*offset]
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches(|c: char| !c.is_alphabetic())
+                .to_lowercase();
+            if matches!(
+                word.as_str(),
+                "mr" | "mrs" | "ms" | "dr" | "mme" | "mlle" | "m" | "prof" | "st" | "etc"
+            ) {
+                continue;
+            }
+            if i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].1.is_ascii_digit()
+                && chars[i + 1].1.is_ascii_digit()
+            {
+                continue;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 fn timing(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {

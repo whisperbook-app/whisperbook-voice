@@ -27,7 +27,7 @@ existing unequal bytes or symlink objects are rejected.
 | `voice.suggest` | `{cast_candidates,voice_library}` | Stable compatible-voice rotation by candidate ID; first library voice reserved for narrator. |
 | `voice.prepare` | `{script,utterance_id}` | Verify frozen text/range/voice/assets; produce RenderRequest and intended RealizedTextMap. |
 | `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; emit committed PCM chunks and a fresh TakeManifest with WAV audio. |
-| `voice.timing` | `{take,render_request}` | Exact utterance bounds for a conservatively detected single sentence; typed unsupported for multiple sentences. |
+| `voice.timing` | `{take,render_request}` | Exact utterance bounds for a conservatively detected single sentence, including recognized EN/FR abbreviations and decimals; typed unsupported for multiple sentences. |
 | `voice.export` | `{script,takes,timings,format:"wav"}` | Exactly ordered explicit takes, frozen script pauses, timing digest validation, WAV and manifest. |
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each

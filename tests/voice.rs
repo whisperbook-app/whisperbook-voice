@@ -1123,3 +1123,130 @@ fn actual_supertonic_all_presets_en_fr() {
     )
     .unwrap();
 }
+
+#[test]
+fn abbreviation_and_decimal_utterances_have_exact_coarse_timing() {
+    for (language, text) in [
+        ("en", "Mr. Bond arrived."),
+        ("en", "Mrs. Bond and Ms. Jones met Dr. Smith."),
+        ("en", "Prof. Smith lives near St. Ives."),
+        ("en", "The value is 3.14."),
+        ("en", "The value is -3.14 and 2.71."),
+        ("en", "\"Mr. Bond arrived.\""),
+        ("fr", "Mme. Martin arrive."),
+        ("fr", "M. Dupont et Mlle. Martin arrivent."),
+        ("fr", "« Mme. Martin mesure 3.14 mètres. »"),
+    ] {
+        let mut f = Fixture::new("diagnostic", text, language, "tone");
+        let render = f.prepared();
+        let (take, _) = f.synth(&render);
+        let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+        result.unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        let timing = f.get(&output(&events, "timing"));
+        assert_eq!(timing["method"], "utterance-boundary");
+        assert_eq!(timing["confidence"], 0.0);
+        assert_eq!(timing["intervals"][0]["start_frame"], 0);
+        assert_eq!(
+            timing["intervals"][0]["end_frame"],
+            f.get(&take)["sample_frames"]
+        );
+        assert_eq!(timing["intervals"][0]["text_range"]["end"], text.len());
+    }
+    for text in [
+        "First. Second.",
+        "Mr. Bond arrived. Mrs. Bond left.",
+        "The value is 3.14. Next value.",
+        "Première phrase ! Deuxième phrase.",
+        "Wait... Then continue.",
+    ] {
+        let mut f = Fixture::new("diagnostic", text, "en", "tone");
+        let render = f.prepared();
+        let (take, _) = f.synth(&render);
+        assert_eq!(
+            f.run("voice.timing", json!({"take":take,"render_request":render}))
+                .0
+                .unwrap_err()
+                .code,
+            "unsupported_timing",
+            "{text}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "Actual neural EN/FR abbreviation/decimal prepare→timing→export roundtrip"]
+fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
+    let output_dir = std::env::var("VOICE_SMOKE_OUTPUT").unwrap_or_else(|_| "smoke-output".into());
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let mut report = vec![];
+    for (language, text) in [
+        ("en", "Mr. Bond measured 3.14 metres."),
+        ("fr", "Mme. Martin mesure 3.14 mètres."),
+    ] {
+        let mut f = Fixture::neural(text, language);
+        let render = f.prepared();
+        let (take, events) = f.synth(&render);
+        let (result, timing_events) =
+            f.run("voice.timing", json!({"take":take,"render_request":render}));
+        result.unwrap();
+        let timing_ref = output(&timing_events, "timing");
+        let timing = f.get(&timing_ref);
+        let take_json = f.get(&take);
+        assert_eq!(timing["intervals"][0]["start_frame"], 0);
+        assert_eq!(
+            timing["intervals"][0]["end_frame"],
+            take_json["sample_frames"]
+        );
+        assert_eq!(timing["intervals"][0]["text_range"]["end"], text.len());
+        assert_eq!(timing["confidence"], 0.0);
+        let (result, export_events) = f.run(
+            "voice.export",
+            json!({"script":f.script,"takes":[take],"timings":[timing_ref],"format":"wav"}),
+        );
+        result.unwrap();
+        let manifest = f.get(&output(&export_events, "export_manifest"));
+        let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+        let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+        let bytes = store.read(&audio).unwrap();
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
+        let pcm = reader
+            .samples::<i16>()
+            .map(|x| x.unwrap())
+            .collect::<Vec<_>>();
+        let chunks = events
+            .iter()
+            .filter(|e| e["type"] == "audio_chunk")
+            .flat_map(|e| {
+                store
+                    .read(&serde_json::from_value(e["audio"].clone()).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chunks,
+            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
+        );
+        let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
+        let export_bytes = store.read(&exported).unwrap();
+        let mut export_reader = hound::WavReader::new(std::io::Cursor::new(&export_bytes)).unwrap();
+        let exported_pcm = export_reader
+            .samples::<i16>()
+            .map(|x| x.unwrap())
+            .collect::<Vec<_>>();
+        let mut expected = pcm.clone();
+        expected.resize(expected.len() + 44100 * 50 / 1000, 0);
+        assert_eq!(exported_pcm, expected);
+        std::fs::write(
+            std::path::Path::new(&output_dir).join(format!("abbreviation-decimal-{language}.wav")),
+            bytes,
+        )
+        .unwrap();
+        report.push(json!({"language":language,"text":text,"measurements":measure_audio(&pcm,44100).unwrap(),"timing":timing,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"subjective_quality":"not assessed"}));
+        wb_voice_release_models();
+    }
+    std::fs::write(
+        std::path::Path::new(&output_dir).join("abbreviation-decimal-roundtrip.json"),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
+}
