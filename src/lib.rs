@@ -1332,7 +1332,8 @@ fn validated_take(store: &Store, t: &Value, rref: &Value) -> Result<(Value, Vec<
     Ok((take, pcm, rate))
 }
 const TERMINATORS: [char; 4] = ['.', '!', '?', '…'];
-/// Closing quotes and brackets a sentence end may carry (French sets them after a space).
+/// Closing quotes and brackets between a sentence end and the next sentence (French sets
+/// them after a space).
 const CLOSERS: [char; 8] = ['"', '\'', '»', '”', '’', ')', ']', '}'];
 /// Opening quotes, brackets and dialogue dashes a sentence may start with.
 const OPENERS: [char; 10] = ['"', '\'', '«', '“', '‘', '(', '[', '{', '—', '–'];
@@ -1340,11 +1341,12 @@ const OPENERS: [char; 10] = ['"', '\'', '«', '“', '‘', '(', '[', '{', '—'
 /// Whether `text` holds one sentence, so that one utterance-boundary interval times it
 /// honestly. A terminator (`. ! ? …`) ends a sentence only where the independent Cast
 /// adapter cuts one: where whitespace follows it, after any further terminators and closing
-/// quotes or brackets. So the periods of a web address, a domain, an e-mail address, a
+/// quotes (paired as Cast pairs them; never a bracket). So the periods of a web address, a domain, an e-mail address, a
 /// decimal or a glued ellipsis end nothing. It is no end either after a title abbreviation
 /// ("Dr. Smith"), or when the text after the whitespace goes on in lower case ("e.g. apples",
 /// "He paused… then", "“Stop!” he cried"). Every text timed before is still timed.
 fn single_sentence(text: &str) -> bool {
+    let closing = closing_quotes(text);
     let chars: Vec<_> = text.char_indices().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1354,7 +1356,7 @@ fn single_sentence(text: &str) -> bool {
             continue;
         }
         while i < chars.len()
-            && (TERMINATORS.contains(&chars[i].1) || CLOSERS.contains(&chars[i].1))
+            && (TERMINATORS.contains(&chars[i].1) || closing.contains(&chars[i].0))
         {
             i += 1;
         }
@@ -1376,6 +1378,37 @@ fn single_sentence(text: &str) -> bool {
         }
     }
     true
+}
+/// Byte offsets of the closing quotation marks of `text`, paired as the independent Cast
+/// adapter pairs them (without importing its implementation): a mark closes the innermost
+/// open quotation it ends, and an apostrophe between two letters or digits is no quote.
+fn closing_quotes(text: &str) -> HashSet<usize> {
+    let mut open = vec![];
+    let mut closing = HashSet::new();
+    for (offset, c) in text.char_indices() {
+        if matches!(c, '\'' | '’') {
+            let before = text[..offset].chars().next_back();
+            let after = text[offset + c.len_utf8()..].chars().next();
+            if before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+        }
+        if open.last() == Some(&c) {
+            open.pop();
+            closing.insert(offset);
+            continue;
+        }
+        open.push(match c {
+            '“' => '”',
+            '«' => '»',
+            '"' => '"',
+            '‘' => '’',
+            '\'' => '\'',
+            _ => continue,
+        });
+    }
+    closing
 }
 /// Whether the word before a period is one of the EN/FR title abbreviations the independent
 /// Cast adapter does not cut after (matched without importing its implementation).
@@ -1837,7 +1870,63 @@ mod audio_quality_tests {
 
 #[cfg(test)]
 mod sentence_tests {
-    use super::single_sentence;
+    use super::{closing_quotes, single_sentence};
+
+    /// Whether the independent Cast adapter's rules split `text`, as one block, into exactly
+    /// one sentence: its cut rule (book mode), copied here so the two can be compared.
+    fn cast_one_sentence(text: &str) -> bool {
+        let closing = closing_quotes(text);
+        let chars: Vec<_> = text.char_indices().collect();
+        let is_closing = |index: usize| closing.contains(&chars[index].0);
+        for (i, (pos, c)) in chars.iter().enumerate() {
+            if !matches!(c, '.' | '!' | '?' | '…') {
+                continue;
+            }
+            if *c == '.' {
+                let word = text[..*pos]
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("")
+                    .to_lowercase();
+                if matches!(
+                    word.as_str(),
+                    "mr" | "mrs" | "ms" | "dr" | "mme" | "mlle" | "m" | "prof" | "st" | "etc"
+                ) {
+                    continue;
+                }
+                if i > 0
+                    && i + 1 < chars.len()
+                    && chars[i - 1].1.is_ascii_digit()
+                    && chars[i + 1].1.is_ascii_digit()
+                {
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < chars.len() && (matches!(chars[j].1, '.' | '!' | '?' | '…') || is_closing(j))
+            {
+                j += 1;
+            }
+            if j < chars.len() && !chars[j].1.is_whitespace() {
+                continue;
+            }
+            loop {
+                while j < chars.len() && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && is_closing(j) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            // A cut before the end starts a second sentence.
+            if j < chars.len() {
+                return false;
+            }
+        }
+        true
+    }
 
     /// The decision before web addresses were timed, kept to check that every text it timed
     /// is still timed.
@@ -1902,5 +1991,39 @@ mod sentence_tests {
         }
         // Both kinds of text occur, so the check above is not vacuous.
         assert!(kept > 10_000 && gained > 10_000, "{kept} {gained}");
+    }
+
+    /// Cast makes the utterances Voice times. Whatever it keeps as one sentence, Voice times,
+    /// so a book's preparation never stops at a sentence Cast handed over whole.
+    #[test]
+    fn every_text_cast_keeps_as_one_sentence_is_timed() {
+        let pieces = [
+            "a", "Bc", "dé", "É", "7", "3.14", "Mr", "mme", "St", "etc", "www", "x@y", " ", "  ",
+            ".", "!", "?", "…", "...", "\"", "'", "«", "»", "“", "”", "‘", "’", "(", ")", "—",
+            "l'a", "\u{a0}",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut one, mut more) = (0, 0);
+        for _ in 0..200_000 {
+            let text: String = (0..1 + next() % 9)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            if cast_one_sentence(&text) {
+                one += 1;
+                assert!(
+                    single_sentence(&text),
+                    "Cast keeps {text:?} whole, Voice refuses it"
+                );
+            } else {
+                more += 1;
+            }
+        }
+        assert!(one > 10_000 && more > 5_000, "{one} {more}");
     }
 }

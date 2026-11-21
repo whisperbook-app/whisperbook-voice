@@ -1292,6 +1292,9 @@ fn a_sentence_ends_only_where_whitespace_and_a_new_sentence_follow() {
         ("fr", "\u{ab} Viens ! \u{bb} dit-elle."),
         ("fr", "Tu viens ?"),
         ("en", "\"Really?!\""),
+        // Cast cuts after closing quotes, never after a closing bracket: one utterance.
+        ("en", "(He left.) Then she came."),
+        ("en", "He nodded (yes!) and left."),
     ] {
         assert_eq!(timing_outcome(text, language), "timed", "{text:?}");
     }
