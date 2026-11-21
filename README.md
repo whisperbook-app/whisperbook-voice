@@ -17,7 +17,11 @@ Execution accepts one JSON invocation on stdin and flushes NDJSON events on
 stdout; diagnostics go to stderr. The host provides `--store`, outside portable
 requests. `STORE/objects/SHA256` contains exact raw media or RFC 8785 canonical
 JSON. Reads require full-reference input grants, including every transitive
-reference. Writes use synced temporary files and atomic no-clobber publication;
+reference. Every operation checks the whole reference closure of its payload
+(grant, length, SHA-256, schema envelope and canonical bytes of each artifact);
+a referenced JSON artifact is checked from its bytes, one artifact at a time,
+without being decoded, so a long book's closure is never held as decoded trees.
+Writes use synced temporary files and atomic no-clobber publication;
 existing unequal bytes or symlink objects are rejected.
 
 ## Operations

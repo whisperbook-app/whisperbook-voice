@@ -1,4 +1,5 @@
 //! Artifact-scoped Voice v1 processor. JSON DTOs are intentionally independent of sibling runtimes.
+mod canonical_refs;
 pub mod piper;
 pub mod reading;
 pub mod supertonic;
@@ -210,17 +211,32 @@ impl Store {
             ));
         }
         let b = self.read(r)?;
-        let v: Value = serde_json::from_slice(&b).map_err(io)?;
-        if v["schema_id"] != r.schema_id || v["schema_version"] != 1 {
-            return Err(err("invalid_artifact", "Schema envelope mismatch"));
-        }
-        if canonical(&v)? != b {
+        decode_json(r, &b)
+    }
+    /// The references a JSON artifact names, after the checks `read_json` makes (grant,
+    /// length, digest, schema envelope, canonical bytes), in the order `refs` meets them
+    /// in the decoded value. Canonical bytes are read where they lie: no `Value` of the
+    /// artifact is built, and its bytes are dropped before the caller checks the
+    /// references. Bytes the scan does not read (not canonical, or nested very deep) are
+    /// decoded as by `read_json`, with its errors.
+    fn json_refs(&self, r: &ArtifactRef) -> Result<Vec<ArtifactRef>> {
+        if r.media_type != "application/json" {
             return Err(err(
                 "invalid_artifact",
-                "JSON input is not RFC8785 canonical",
+                "JSON reference must declare application/json",
             ));
         }
-        Ok(v)
+        let b = self.read(r)?;
+        let Some(scan) = canonical_refs::scan(&b) else {
+            return refs(&decode_json(r, &b)?);
+        };
+        if !scan.names(r) {
+            return Err(err("invalid_artifact", "Schema envelope mismatch"));
+        }
+        scan.refs
+            .into_iter()
+            .map(|dep| dep.map_err(|e| err("invalid_artifact", e.to_string())))
+            .collect()
     }
     pub fn put(&self, schema: &str, media: &str, b: &[u8]) -> Result<ArtifactRef> {
         let r = ArtifactRef {
@@ -267,13 +283,27 @@ impl Store {
         }
         self.verify(r)?;
         if r.media_type == "application/json" {
-            let v = self.read_json(r)?;
-            for dep in refs(&v)? {
+            // Only the references stay alive while they are checked, not the artifact.
+            for dep in self.json_refs(r)? {
                 self.verify_tree(&dep, seen)?;
             }
         }
         Ok(())
     }
+}
+/// `bytes` of a verified JSON reference, decoded after its envelope and canonical form.
+fn decode_json(r: &ArtifactRef, bytes: &[u8]) -> Result<Value> {
+    let v: Value = serde_json::from_slice(bytes).map_err(io)?;
+    if v["schema_id"] != r.schema_id || v["schema_version"] != 1 {
+        return Err(err("invalid_artifact", "Schema envelope mismatch"));
+    }
+    if canonical(&v)? != bytes {
+        return Err(err(
+            "invalid_artifact",
+            "JSON input is not RFC8785 canonical",
+        ));
+    }
+    Ok(v)
 }
 fn refs(v: &Value) -> Result<Vec<ArtifactRef>> {
     let mut out = vec![];
