@@ -1224,6 +1224,101 @@ fn abbreviation_and_decimal_utterances_have_exact_coarse_timing() {
     }
 }
 
+/// The code voice.timing answers for `text` in `language`, or "timed" when it times it as
+/// one sentence covering the whole take.
+fn timing_outcome(text: &str, language: &str) -> String {
+    let mut f = Fixture::new("diagnostic", text, language, "tone");
+    let render = f.prepared();
+    let (take, _) = f.synth(&render);
+    let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+    if let Err(e) = result {
+        return e.code;
+    }
+    let timing = f.get(&output(&events, "timing"));
+    assert_eq!(timing["granularity"], "sentence", "{text:?}");
+    assert_eq!(timing["intervals"].as_array().unwrap().len(), 1, "{text:?}");
+    assert_eq!(
+        timing["intervals"][0]["text_range"]["end"],
+        text.len(),
+        "{text:?}"
+    );
+    assert_eq!(
+        timing["intervals"][0]["end_frame"],
+        f.get(&take)["sample_frames"],
+        "{text:?}"
+    );
+    "timed".into()
+}
+
+/// A terminator ends a sentence only where whitespace follows it, as Cast cuts sentences,
+/// and only when the text after that whitespace does not go on in lower case. The period of
+/// an address, a domain, an e-mail address, a decimal or a glued ellipsis ends nothing.
+/// All text is synthetic.
+#[test]
+fn a_sentence_ends_only_where_whitespace_and_a_new_sentence_follow() {
+    for (language, text) in [
+        // Web addresses and domain names, alone (a front-matter line) or inside a sentence.
+        ("en", "www.example.org"),
+        ("en", "WWW.EXAMPLE.ORG"),
+        ("en", "example.com"),
+        ("en", "Visit www.example.org for news."),
+        (
+            "en",
+            "See https://books.example.co.uk/a/b.html?x=1.5 today.",
+        ),
+        ("fr", "Rendez-vous sur exemple.fr."),
+        ("en", "(www.example.org)"),
+        // E-mail addresses.
+        ("en", "reader@example.com"),
+        ("en", "Write to first.last@mail.example.net."),
+        // Abbreviations: a known title, or a period the sentence goes on after.
+        ("en", "We met Dr. Smith at noon."),
+        ("en", "Bring fruit, e.g. apples or pears."),
+        ("en", "Bring fruit, i.e. apples, and so on, etc. and more."),
+        ("en", "The U.S.A. delegation arrived."),
+        // Decimals and dotted numbers.
+        ("en", "It weighs 2.5 kg and costs 10.99."),
+        ("en", "Version 1.2.3 is out."),
+        ("en", "Only .5 remains."),
+        // Ellipses: trailing, glued, or with the sentence going on in lower case.
+        ("en", "And then..."),
+        ("en", "And then\u{2026}"),
+        ("en", "Well...maybe not."),
+        ("en", "Wait\u{2026}what?"),
+        ("en", "He paused... then went on."),
+        ("en", "He paused\u{2026} then went on."),
+        // Dialogue whose sentence goes on after the closing quote.
+        ("en", "\u{201c}Stop!\u{201d} he cried."),
+        ("fr", "\u{ab} Viens ! \u{bb} dit-elle."),
+        ("fr", "Tu viens ?"),
+        ("en", "\"Really?!\""),
+    ] {
+        assert_eq!(timing_outcome(text, language), "timed", "{text:?}");
+    }
+    for (language, text) in [
+        ("en", "First. Second."),
+        ("en", "Is it? Yes!"),
+        ("en", "Visit example.com. Then leave."),
+        ("en", "Write to reader@example.com. We reply."),
+        ("en", "It costs 3.50. That is cheap."),
+        ("en", "Wait... Then continue."),
+        ("en", "Wait\u{2026} Then continue."),
+        ("en", "He left. 5 people stayed."),
+        ("en", "\u{201c}Stop!\u{201d} She ran."),
+        ("en", "\"Go.\" \"Now,\" she said."),
+        ("en", "He left. (Then she came.)"),
+        ("fr", "Il part. \u{ab} Viens ! \u{bb} dit-elle."),
+        ("fr", "Tu viens ? Oui."),
+        ("fr", "Il part. \u{2014} Et toi ?"),
+    ] {
+        assert_eq!(
+            timing_outcome(text, language),
+            "unsupported_timing",
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "Actual neural EN/FR abbreviation/decimal prepare→timing→export roundtrip"]
 fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
