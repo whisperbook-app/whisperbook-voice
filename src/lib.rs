@@ -3,6 +3,7 @@ mod canonical_refs;
 pub mod piper;
 pub mod reading;
 pub mod supertonic;
+mod verified;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -186,6 +187,10 @@ impl Store {
         Ok(path)
     }
     fn verify(&self, r: &ArtifactRef) -> Result<()> {
+        self.verify_fingerprinted(r).map(|_| ())
+    }
+    /// `verify`, with what the file was before its length and digest were checked.
+    fn verify_fingerprinted(&self, r: &ArtifactRef) -> Result<Option<verified::Fingerprint>> {
         if !self.grants.contains(r) {
             return Err(err(
                 "undeclared_artifact",
@@ -193,19 +198,35 @@ impl Store {
             ));
         }
         let path = self.object_path(r)?;
+        let before = verified::file_fingerprint(&path);
         if fs::metadata(&path).map_err(io)?.len() != r.byte_length
             || file_digest(&path)? != r.sha256
         {
             return Err(err("artifact_integrity", "Length or digest mismatch"));
         }
-        Ok(())
+        Ok(before)
     }
     fn read_verified(&self, r: &ArtifactRef) -> Result<Vec<u8>> {
-        let b = fs::read(self.object_path(r)?).map_err(io)?;
+        self.read_checked(r).map(|(bytes, _)| bytes)
+    }
+    /// An artifact's bytes, and whether they were taken as verified: this process verified
+    /// this reference completely (`verify_tree`) from a file that was the same file before
+    /// and after this read. Otherwise the bytes are hashed, as they always were.
+    fn read_checked(&self, r: &ArtifactRef) -> Result<(Vec<u8>, bool)> {
+        let path = self.object_path(r)?;
+        let known = verified::known(&self.root, r);
+        let unchanged = |path: &Path| known.is_some() && verified::file_fingerprint(path) == known;
+        let before = unchanged(&path);
+        let b = fs::read(&path).map_err(io)?;
+        if before && b.len() as u64 == r.byte_length && unchanged(&path) {
+            return Ok((b, true));
+        }
+        #[cfg(test)]
+        verified::note(&path, "hashed");
         if b.len() as u64 != r.byte_length || sha(&b) != r.sha256 {
             return Err(err("artifact_integrity", "Length or digest mismatch"));
         }
-        Ok(b)
+        Ok((b, false))
     }
     pub fn read_json(&self, r: &ArtifactRef) -> Result<Value> {
         if r.media_type != "application/json" {
@@ -214,8 +235,78 @@ impl Store {
                 "JSON reference must declare application/json",
             ));
         }
-        let b = self.read(r)?;
+        if !self.grants.contains(r) {
+            return Err(err(
+                "undeclared_artifact",
+                "Artifact lacks explicit full-reference grant",
+            ));
+        }
+        let (b, trusted) = self.read_checked(r)?;
+        if trusted {
+            // Its envelope and canonical form were checked when it was verified.
+            return serde_json::from_slice(&b).map_err(io);
+        }
+        #[cfg(test)]
+        verified::note(&self.root.join("objects").join(&r.sha256), "decoded");
         decode_json(r, &b)
+    }
+    /// The text of block `block_id` of the reading book `reading` names, as a search of
+    /// the decoded book's blocks finds it. The texts of a book this process verified are
+    /// read once and kept (`verified::BlockTexts`) while its file is the same file;
+    /// otherwise, and for an id that is not a string, the book is decoded as before.
+    fn block_text(&self, reading: &Value, block_id: &Value) -> Result<String> {
+        let r = reference(reading)?;
+        if r.schema_id != "whisperbook.reading_book" {
+            return Err(err("invalid_artifact", "Expected reading_book"));
+        }
+        let unknown = || err("invalid_range", "Unknown script block");
+        let not_text = || err("invalid_request", "text must be a string");
+        if let Some(id) = block_id.as_str() {
+            if let Some(texts) = self.block_texts(&r)? {
+                return match texts.get(id) {
+                    Some(Some(text)) => Ok(text.to_owned()),
+                    Some(None) => Err(not_text()),
+                    None => Err(unknown()),
+                };
+            }
+        }
+        let book = self.read_json(&r)?;
+        let block = a(&book, "blocks")?
+            .iter()
+            .find(|b| b["block_id"] == *block_id)
+            .ok_or_else(unknown)?;
+        s(block, "text").map(str::to_owned)
+    }
+    /// A verified reading book's block texts, or `None` where the book must be decoded
+    /// with its checks: this process did not verify it, or its file is no longer the same.
+    fn block_texts(&self, r: &ArtifactRef) -> Result<Option<Arc<verified::BlockTexts>>> {
+        if r.media_type != "application/json" || !self.grants.contains(r) {
+            return Ok(None);
+        }
+        let path = self.object_path(r)?;
+        let Some(file) = verified::known(&self.root, r) else {
+            return Ok(None);
+        };
+        if verified::file_fingerprint(&path) != Some(file) {
+            return Ok(None);
+        }
+        // One reader at a time: a second one waits and finds the texts kept, instead of
+        // decoding the same book beside the first.
+        let _reading = verified::reading_turn();
+        if let Some(texts) = verified::reading(&self.root, r, file) {
+            return Ok(Some(texts));
+        }
+        let (b, trusted) = self.read_checked(r)?;
+        if !trusted {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        verified::note(&path, "indexed");
+        let book: Value = serde_json::from_slice(&b).map_err(io)?;
+        drop(b);
+        let texts = Arc::new(verified::BlockTexts::new(a(&book, "blocks")?));
+        verified::keep_reading(&self.root, r, file, &texts);
+        Ok(Some(texts))
     }
     /// The references a JSON artifact names, after the checks `read_json` makes (grant,
     /// length, digest, schema envelope, canonical bytes), in the order `refs` meets them
@@ -231,6 +322,8 @@ impl Store {
             ));
         }
         let b = self.read(r)?;
+        #[cfg(test)]
+        verified::note(&self.root.join("objects").join(&r.sha256), "walked");
         let Some(scan) = canonical_refs::scan(&b) else {
             return refs(&decode_json(r, &b)?);
         };
@@ -282,17 +375,61 @@ impl Store {
         self.put(s(v, "schema_id")?, "application/json", &canonical(v)?)
     }
     fn verify_tree(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<()> {
-        if !seen.insert(r.clone()) {
+        if seen.contains(r) || self.trust_verified(r, seen)? {
             return Ok(());
         }
-        self.verify(r)?;
-        if r.media_type == "application/json" {
-            // Only the references stay alive while they are checked, not the artifact.
-            for dep in self.json_refs(r)? {
-                self.verify_tree(&dep, seen)?;
+        seen.insert(r.clone());
+        let mut deps = vec![];
+        let before = if r.media_type == "application/json" {
+            // `json_refs` reads the artifact and checks its length and digest, so its
+            // file is not hashed a second time here.
+            if !self.grants.contains(r) {
+                return Err(err(
+                    "undeclared_artifact",
+                    "Artifact lacks explicit full-reference grant",
+                ));
             }
+            let before = verified::file_fingerprint(&self.object_path(r)?);
+            // Only the references stay alive while they are checked, not the artifact.
+            deps = self.json_refs(r)?;
+            for dep in &deps {
+                self.verify_tree(dep, seen)?;
+            }
+            before
+        } else {
+            self.verify_fingerprinted(r)?
+        };
+        // Kept for this process's later invocations only if the file was the same file
+        // from before its first check to after its closure's last.
+        let path = self.root.join("objects").join(&r.sha256);
+        if let Some(file) = before.filter(|_| verified::file_fingerprint(&path) == before) {
+            verified::record(&self.root, r, file, deps);
         }
         Ok(())
+    }
+    /// Takes an artifact as verified, with its whole closure, when this process verified
+    /// all of it from files that are still the same files. Every member must be granted to
+    /// this invocation, as on a full check, and each file's fingerprint is compared, with
+    /// one `stat` and without reading it. False means: verify it in full.
+    fn trust_verified(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<bool> {
+        let Some(members) = verified::closure(&self.root, r) else {
+            return Ok(false);
+        };
+        if members.iter().any(|(m, _)| !self.grants.contains(m)) {
+            return Err(err(
+                "undeclared_artifact",
+                "Artifact lacks explicit full-reference grant",
+            ));
+        }
+        for (m, file) in &members {
+            if verified::file_fingerprint(&self.root.join("objects").join(&m.sha256)) != Some(*file)
+            {
+                verified::forget(&self.root, m);
+                return Ok(false);
+            }
+        }
+        seen.extend(members.into_iter().map(|(m, _)| m));
+        Ok(true)
     }
 }
 /// `bytes` of a verified JSON reference, decoded after its envelope and canonical form.
@@ -563,27 +700,36 @@ fn fingerprint(metadata: &fs::Metadata) -> [u64; 7] {
         metadata.ctime_nsec() as u64,
     ]
 }
+#[cfg(unix)]
+const FILE_DIGESTS: usize = 4096;
 /// Bounded process-local verification cache. A grant is checked separately on
 /// every call; inode/size/mtime/ctime drift triggers a fresh streaming hash.
+/// When it is full the oldest paths leave first: each passage adds a few new files, and
+/// emptying it whole made the next call hash the model pack and the runtime again.
 fn file_digest(path: &Path) -> Result<String> {
     #[cfg(unix)]
     let before = fingerprint(&fs::metadata(path).map_err(io)?);
     #[cfg(unix)]
-    type HashCache = HashMap<PathBuf, ([u64; 7], String)>;
+    type HashCache = (
+        HashMap<PathBuf, ([u64; 7], String)>,
+        std::collections::VecDeque<PathBuf>,
+    );
     #[cfg(unix)]
     static VERIFIED: OnceLock<Mutex<HashCache>> = OnceLock::new();
     #[cfg(unix)]
     {
         let cache = VERIFIED
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(Default::default)
             .lock()
             .map_err(|_| err("internal_error", "Verification cache lock poisoned"))?;
-        if let Some((stat, digest)) = cache.get(path) {
+        if let Some((stat, digest)) = cache.0.get(path) {
             if *stat == before {
                 return Ok(digest.clone());
             }
         }
     }
+    #[cfg(test)]
+    verified::note(path, "hashed");
     let mut file = fs::File::open(path).map_err(io)?;
     let mut buffer = [0u8; 65536];
     let mut hasher = Sha256::new();
@@ -602,13 +748,21 @@ fn file_digest(path: &Path) -> Result<String> {
             return Err(err("artifact_integrity", "File changed while hashing"));
         }
         let mut cache = VERIFIED
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(Default::default)
             .lock()
             .map_err(|_| err("internal_error", "Verification cache lock poisoned"))?;
-        if cache.len() >= 128 {
-            cache.clear();
+        let (digests, order) = &mut *cache;
+        if digests
+            .insert(path.to_path_buf(), (after, digest.clone()))
+            .is_none()
+        {
+            order.push_back(path.to_path_buf());
+            while order.len() > FILE_DIGESTS {
+                if let Some(old) = order.pop_front() {
+                    digests.remove(&old);
+                }
+            }
         }
-        cache.insert(path.to_path_buf(), (after, digest.clone()));
     }
     Ok(digest)
 }
@@ -819,12 +973,7 @@ fn prepare(
     {
         return Err(err("limit_exceeded", "Empty or oversized utterance"));
     }
-    let reading = typed(store, &script["reading_book"], "reading_book")?;
-    let block = a(&reading, "blocks")?
-        .iter()
-        .find(|b| b["block_id"] == u["block_id"])
-        .ok_or_else(|| err("invalid_range", "Unknown script block"))?;
-    let block_text = s(block, "text")?;
+    let block_text = store.block_text(&script["reading_book"], &u["block_id"])?;
     let start = u["range"]["start"]
         .as_u64()
         .ok_or_else(|| err("invalid_range", "Missing start"))? as usize;

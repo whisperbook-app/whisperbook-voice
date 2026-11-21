@@ -21,6 +21,13 @@ reference. Every operation checks the whole reference closure of its payload
 (grant, length, SHA-256, schema envelope and canonical bytes of each artifact);
 a referenced JSON artifact is checked from its bytes, one artifact at a time,
 without being decoded, so a long book's closure is never held as decoded trees.
+A worker process makes that check once per artifact: an artifact it verified,
+with its whole closure, is taken as verified by its later invocations while each
+file is the same file (device, inode, length, modification and change times; one
+`stat` each). Every member must still be granted to the invocation at hand, and
+a changed or replaced file is read and checked in full. `voice.prepare` reads one
+block of the reading book; the block texts of a verified book are read once and
+kept the same way, for two books within 128 MiB.
 Writes use synced temporary files and atomic no-clobber publication;
 existing unequal bytes or symlink objects are rejected.
 
