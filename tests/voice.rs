@@ -1547,3 +1547,59 @@ fn actual_piper_reading_profile_roundtrip() {
     )
     .unwrap();
 }
+
+/// A book keeps its pinned profile, and every book started with the release labelled 1.1.0
+/// is pinned "1.1.0". Such a profile runs on this release as one pinned to it: the same
+/// preparation, reading normalization, synthesis and timing, and `describe` advertises it
+/// with the same settings. Only the completion provenance names the runtime.
+#[test]
+fn profiles_pinned_to_the_prior_release_run_unchanged() {
+    assert_eq!(PRIOR_VERSION, "1.1.0");
+    assert_ne!(VERSION, PRIOR_VERSION);
+    let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
+    let prepared = [VERSION, PRIOR_VERSION].map(|version| {
+        let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
+        f.profile.adapter_version = version.into();
+        f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
+        let (result, events) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let provenance = &events.last().unwrap()["result"]["implementation_provenance"];
+        assert_eq!(provenance["adapter_version"], VERSION);
+        assert_eq!(provenance["execution_profile"]["adapter_version"], version);
+        let render = f.get(&output(&events, "render_request"));
+        let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+        (render["engine_text"].clone(), map["realization_version"].clone())
+    });
+    assert_eq!(prepared[0], prepared[1]);
+    assert_eq!(prepared[0].1, reading::PROFILE);
+    let timed = [VERSION, PRIOR_VERSION].map(|version| {
+        let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
+        f.profile.adapter_version = version.into();
+        let render = f.prepared();
+        let (take, _) = f.synth(&render);
+        let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let timing = f.get(&output(&events, "timing"));
+        (
+            f.get(&take)["sample_frames"].clone(),
+            timing["intervals"].clone(),
+        )
+    });
+    assert_eq!(timed[0], timed[1]);
+    for operation in describe()["operations"].as_array().unwrap() {
+        let profiles = operation["profiles"].as_array().unwrap();
+        let current: Vec<_> = profiles
+            .iter()
+            .filter(|p| p["adapter_version"] == VERSION)
+            .collect();
+        assert!(!current.is_empty());
+        for profile in current {
+            let mut prior = profile.clone();
+            prior["adapter_version"] = json!(PRIOR_VERSION);
+            assert!(profiles.contains(&prior), "{prior}");
+        }
+    }
+}

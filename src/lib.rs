@@ -20,6 +20,10 @@ use std::{
 
 pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release this one fixes. A profile pinned to it runs here exactly as one pinned to
+/// `VERSION`, and `describe` advertises it with the same settings: 1.1.1 changes no output
+/// of 1.1.0, it only times sentences 1.1.0 refused and checks references from their bytes.
+pub const PRIOR_VERSION: &str = "1.1.0";
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -399,6 +403,7 @@ pub fn describe() -> Value {
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
   let prior=profiles.iter().flat_map(|p|[LEGACY_VERSION,TYPOGRAPHY_VERSION].map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p["settings"].as_object_mut().unwrap().remove("text_normalization");p})).collect::<Vec<_>>();profiles.extend(prior);
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
+  let fixed=profiles.iter().filter(|p|p["adapter_version"]==VERSION).map(|p|{let mut p=p.clone();p["adapter_version"]=json!(PRIOR_VERSION);p}).collect::<Vec<_>>();profiles.extend(fixed);
   json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
     json!({"wire_version":"1.0.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
@@ -514,11 +519,15 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .to_owned();
     Ok((rate, speed, binding, variant))
 }
+/// Whether a profile is pinned to this release or to the one it fixes.
+fn current(adapter_version: &str) -> bool {
+    adapter_version == VERSION || adapter_version == PRIOR_VERSION
+}
 fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
     match p.settings.get("text_normalization") {
         None => Ok(false),
-        Some(value) if p.adapter_version == VERSION && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
-        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 policy")),
+        Some(value) if current(&p.adapter_version) && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0 or later, a speech profile and the explicit enfr-reading-v1 policy")),
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
@@ -532,7 +541,7 @@ fn engine(p: &ExecutionProfile) -> Result<&'static str> {
         }
         "external-native-v1" => Ok("external-native"),
         supertonic::PROFILE => Ok("supertonic3"),
-        piper::PROFILE if p.adapter_version == VERSION => Ok("piper-vits"),
+        piper::PROFILE if current(&p.adapter_version) => Ok("piper-vits"),
         "android-system-tts-v1" => Ok("android-system-tts"),
         _ => Err(err("unsupported_profile", "Unknown execution profile")),
     }
@@ -1574,7 +1583,7 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
+            || ![VERSION, PRIOR_VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
                 .contains(&req.execution_profile.adapter_version.as_str())
         {
             return Err(err(
