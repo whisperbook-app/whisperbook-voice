@@ -1563,43 +1563,65 @@ fn validated_take(store: &Store, t: &Value, rref: &Value) -> Result<(Value, Vec<
     }
     Ok((take, pcm, rate))
 }
+const TERMINATORS: [char; 4] = ['.', '!', '?', '…'];
+/// Closing quotes and brackets a sentence end may carry (French sets them after a space).
+const CLOSERS: [char; 8] = ['"', '\'', '»', '”', '’', ')', ']', '}'];
+/// Opening quotes, brackets and dialogue dashes a sentence may start with.
+const OPENERS: [char; 10] = ['"', '\'', '«', '“', '‘', '(', '[', '{', '—', '–'];
+
+/// Whether `text` holds one sentence, so that one utterance-boundary interval times it
+/// honestly. A terminator (`. ! ? …`) ends a sentence only where the independent Cast
+/// adapter cuts one: where whitespace follows it, after any further terminators and closing
+/// quotes or brackets. So the periods of a web address, a domain, an e-mail address, a
+/// decimal or a glued ellipsis end nothing. It is no end either after a title abbreviation
+/// ("Dr. Smith"), or when the text after the whitespace goes on in lower case ("e.g. apples",
+/// "He paused… then", "“Stop!” he cried"). Every text timed before is still timed.
 fn single_sentence(text: &str) -> bool {
-    let rest = text.trim_end_matches(|c: char| {
-        c.is_whitespace() || ['"', '\'', '»', '”', '’', ')', ']', '}'].contains(&c)
-    });
-    let body = rest.trim_end_matches(['.', '!', '?', '…']);
-    let chars: Vec<_> = body.char_indices().collect();
-    for (i, (offset, c)) in chars.iter().enumerate() {
-        if !matches!(c, '.' | '!' | '?' | '…') {
+    let chars: Vec<_> = text.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (offset, c) = chars[i];
+        i += 1;
+        if !TERMINATORS.contains(&c) || (c == '.' && title_abbreviation(&text[..offset])) {
             continue;
         }
-        if *c == '.' {
-            // Match the independent Cast adapter's EN/FR abbreviation and
-            // decimal exceptions without importing its implementation. These
-            // periods do not imply an internal sentence boundary.
-            let word = body[..*offset]
-                .split_whitespace()
-                .last()
-                .unwrap_or("")
-                .trim_start_matches(|c: char| !c.is_alphabetic())
-                .to_lowercase();
-            if matches!(
-                word.as_str(),
-                "mr" | "mrs" | "ms" | "dr" | "mme" | "mlle" | "m" | "prof" | "st" | "etc"
-            ) {
-                continue;
-            }
-            if i > 0
-                && i + 1 < chars.len()
-                && chars[i - 1].1.is_ascii_digit()
-                && chars[i + 1].1.is_ascii_digit()
-            {
-                continue;
-            }
+        while i < chars.len()
+            && (TERMINATORS.contains(&chars[i].1) || CLOSERS.contains(&chars[i].1))
+        {
+            i += 1;
         }
-        return false;
+        if i < chars.len() && !chars[i].1.is_whitespace() {
+            continue;
+        }
+        let mut next = i;
+        while next < chars.len()
+            && (chars[next].1.is_whitespace()
+                || CLOSERS.contains(&chars[next].1)
+                || OPENERS.contains(&chars[next].1))
+        {
+            next += 1;
+        }
+        match chars.get(next) {
+            None => break,
+            Some((_, first)) if first.is_lowercase() => i = next,
+            Some(_) => return false,
+        }
     }
     true
+}
+/// Whether the word before a period is one of the EN/FR title abbreviations the independent
+/// Cast adapter does not cut after (matched without importing its implementation).
+fn title_abbreviation(before: &str) -> bool {
+    let word = before
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase();
+    matches!(
+        word.as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "mme" | "mlle" | "m" | "prof" | "st" | "etc"
+    )
 }
 
 fn timing(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
@@ -2211,5 +2233,75 @@ mod audio_quality_tests {
             .unwrap()
             .iter()
             .any(|q| q["code"] == "implausible_duration"));
+    }
+}
+
+#[cfg(test)]
+mod sentence_tests {
+    use super::single_sentence;
+
+    /// The decision before web addresses were timed, kept to check that every text it timed
+    /// is still timed.
+    fn single_sentence_before(text: &str) -> bool {
+        let rest = text.trim_end_matches(|c: char| {
+            c.is_whitespace() || ['"', '\'', '»', '”', '’', ')', ']', '}'].contains(&c)
+        });
+        let body = rest.trim_end_matches(['.', '!', '?', '…']);
+        let chars: Vec<_> = body.char_indices().collect();
+        for (i, (offset, c)) in chars.iter().enumerate() {
+            if !matches!(c, '.' | '!' | '?' | '…') {
+                continue;
+            }
+            if *c == '.' {
+                let word = body[..*offset]
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_start_matches(|c: char| !c.is_alphabetic())
+                    .to_lowercase();
+                if matches!(
+                    word.as_str(),
+                    "mr" | "mrs" | "ms" | "dr" | "mme" | "mlle" | "m" | "prof" | "st" | "etc"
+                ) {
+                    continue;
+                }
+                if i > 0
+                    && i + 1 < chars.len()
+                    && chars[i - 1].1.is_ascii_digit()
+                    && chars[i + 1].1.is_ascii_digit()
+                {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn every_text_1_1_0_timed_is_still_timed() {
+        let pieces = [
+            "a", "Bc", "dé", "É", "7", "3.14", "Mr", "mme", "St", "etc", "www", "x@y", " ", "  ",
+            ".", "!", "?", "…", "...", "\"", "'", "«", "»", "“", "”", "’", "(", ")", "—", "\u{a0}",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut kept, mut gained) = (0, 0);
+        for _ in 0..200_000 {
+            let text: String = (0..1 + next() % 9)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let (before, after) = (single_sentence_before(&text), single_sentence(&text));
+            assert!(!before || after, "{text:?} was timed and is now refused");
+            kept += usize::from(before);
+            gained += usize::from(after && !before);
+        }
+        // Both kinds of text occur, so the check above is not vacuous.
+        assert!(kept > 10_000 && gained > 10_000, "{kept} {gained}");
     }
 }
