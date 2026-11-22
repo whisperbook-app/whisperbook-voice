@@ -27,7 +27,11 @@ the references it dereferences (the Script, its reading_book, voice_assignment,
 voice_library and pronunciations for `voice.prepare`; capability token
 `grants.dereferenced.v1`); a larger grant set, such as the transitive closure,
 is valid, and artifacts the operation never opens (mentions, chapter slices,
-segmentation or attribution) are neither required nor read. Writes use synced temporary files and atomic no-clobber publication;
+segmentation or attribution) are neither required nor read. The reading_book,
+the largest artifact `voice.prepare` and `voice.synthesize` dereference, is checked
+on its bytes (digest, envelope, canonical form), and only the utterance's block is
+decoded. Bytes the byte check cannot accept are decoded whole, with the same result
+and errors. Writes use synced temporary files and atomic no-clobber publication;
 existing unequal bytes or symlink objects are rejected.
 
 #### Operations

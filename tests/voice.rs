@@ -1637,3 +1637,56 @@ fn profiles_pinned_to_earlier_labels_run_unchanged() {
     );
     assert_eq!(result.unwrap_err().code, "unsupported_profile");
 }
+
+#[test]
+fn a_reading_book_that_fails_a_check_is_refused_as_when_decoded_whole() {
+    // voice.prepare reads its block from the book's bytes; whatever that cannot accept goes
+    // through decoding the whole book, so these refusals keep their codes and messages.
+    let refused = |block_id: &str, bytes: Vec<u8>, version: u32| {
+        let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+        let store = Store::new(f.dir.path(), vec![]).unwrap();
+        let mut reading = store
+            .put("whisperbook.reading_book", "application/json", &bytes)
+            .unwrap();
+        reading.schema_version = version;
+        let mut script = f.get(&f.script);
+        script["reading_book"] = json!(reading);
+        script["utterances"][0]["block_id"] = json!(block_id);
+        f.script = store.put_json(&script).unwrap();
+        f.grants.extend([reading, f.script.clone()]);
+        let (result, _) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        let e = result.unwrap_err();
+        (e.code, e.message)
+    };
+    let book = |blocks: Value| {
+        canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":blocks}))
+            .unwrap()
+    };
+    let good = || book(json!([{"block_id":"b","text":"Hello."}]));
+    let mut spaced = good();
+    spaced.insert(1, b' ');
+    let pair = |code: &str, message: &str| (code.to_owned(), message.to_owned());
+    assert_eq!(
+        refused("missing", good(), 1),
+        pair("invalid_range", "Unknown script block")
+    );
+    assert_eq!(
+        refused("b", spaced, 1),
+        pair("invalid_artifact", "JSON input is not RFC8785 canonical")
+    );
+    assert_eq!(
+        refused("b", good(), 2),
+        pair("artifact_integrity", "Schema envelope mismatch")
+    );
+    assert_eq!(
+        refused("b", book(json!({"block_id":"b","text":"Hello."})), 1),
+        pair("invalid_request", "blocks must be an array")
+    );
+    assert_eq!(
+        refused("b", book(json!([{"block_id":"b","text":7}])), 1),
+        pair("invalid_request", "text must be a string")
+    );
+}

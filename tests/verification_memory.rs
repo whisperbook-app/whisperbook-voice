@@ -3,8 +3,10 @@
 //! PDF: reading book 25 MB, mentions 16 MB, raw book 15 MB, cast candidates 14 MB), and a build
 //! that walked it held decoded `serde_json::Value` trees many times their bytes (Voice 1.1.0
 //! `936928d`; fixed in 1.1.1). voice.timing and voice.suggest dereference none of the large
-//! artifacts, so neither may hold more than one artifact's worth. This binary counts the heap with
-//! its own allocator, so it holds this one test. All text is synthetic.
+//! artifacts, so neither may hold more than one artifact's worth. voice.prepare and
+//! voice.synthesize need one block of the reading book, which they find in its bytes without
+//! decoding the whole book. This binary counts the heap with its own allocator, so it holds this
+//! one test. All text is synthetic.
 use serde_json::{json, Value};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -54,12 +56,13 @@ fn peak_above_start<T>(run: impl FnOnce() -> T) -> (usize, T) {
 }
 
 /// A book whose closure holds `blocks` synthetic sentences in each of its raw book, reading
-/// book and mentions, prepared and synthesized for its first utterance.
+/// book and mentions, prepared and synthesized for one utterance, from its last block.
 struct Book {
     dir: tempfile::TempDir,
     grants: Vec<ArtifactRef>,
     cast: ArtifactRef,
     library: ArtifactRef,
+    script: ArtifactRef,
     render: ArtifactRef,
     take: ArtifactRef,
     sizes: Vec<u64>,
@@ -148,10 +151,11 @@ impl Book {
             "voice_assignment",
             json!({"voice_library":library,"cast_candidates":cast,"assignments":[],"narrator_voice_id":"v"}),
         );
-        let text = sentence(0);
+        let last = blocks - 1;
+        let text = sentence(last);
         let script = put(
             "script",
-            json!({"reading_book":reading,"voice_assignment":assignment,"chapter_id":"ch","utterances":[{"utterance_id":"u","block_id":"b0","range":{"start":0,"end":text.len()},"text":text,"speaker_kind":"narrator","voice_id":"v","pause_after_ms":50}]}),
+            json!({"reading_book":reading,"voice_assignment":assignment,"chapter_id":"ch","utterances":[{"utterance_id":"u","block_id":format!("b{last}"),"range":{"start":0,"end":text.len()},"text":text,"speaker_kind":"narrator","voice_id":"v","pause_after_ms":50}]}),
         );
         drop(put);
         let render = find(
@@ -177,10 +181,22 @@ impl Book {
             grants,
             cast,
             library,
+            script,
             render,
             take,
             sizes,
         }
+    }
+    /// The heap voice.prepare and voice.synthesize need above the start, at their peaks.
+    fn passage_peaks(&mut self) -> (usize, usize) {
+        let root = self.dir.path().to_path_buf();
+        let mut grants = self.grants.clone();
+        let prepare = json!({"script":self.script,"utterance_id":"u"});
+        let synthesize = json!({"render_request":self.render});
+        let (prepare, _) = peak_above_start(|| run(&root, &mut grants, "voice.prepare", prepare));
+        let (synthesize, _) =
+            peak_above_start(|| run(&root, &mut grants, "voice.synthesize", synthesize));
+        (prepare, synthesize)
     }
     fn largest(&self) -> usize {
         *self.sizes.iter().max().unwrap() as usize
@@ -201,19 +217,25 @@ impl Book {
 }
 
 #[test]
-fn timing_and_suggest_of_a_long_book_hold_no_decoded_closure() {
-    let (control_timing, control_suggest) = Book::new(1).peaks();
+fn no_operation_holds_a_long_books_decoded_trees() {
+    let mut control = Book::new(1);
+    let (control_timing, control_suggest) = control.peaks();
+    let (control_prepare, control_synthesize) = control.passage_peaks();
     let mut book = Book::new(12_000);
     let (largest, closure) = (book.largest(), book.closure());
     let (timing, suggest) = book.peaks();
+    let (prepare, synthesize) = book.passage_peaks();
     println!(
-        "VERIFICATION_MEMORY closure_bytes={closure} largest_artifact_bytes={largest} control_timing={control_timing} timing={timing} control_suggest={control_suggest} suggest={suggest}"
+        "VERIFICATION_MEMORY closure_bytes={closure} largest_artifact_bytes={largest} control_timing={control_timing} timing={timing} control_suggest={control_suggest} suggest={suggest} control_prepare={control_prepare} prepare={prepare} control_synthesize={control_synthesize} synthesize={synthesize}"
     );
-    // Neither operation dereferences the long book's artifacts; 2× the largest one leaves room
-    // for a build that reads one of them as bytes, never for the closure's decoded trees.
+    // An operation may hold an artifact's bytes (2× the largest leaves room for one read and
+    // its copy), never a decoded tree of the closure or of the reading book, which costs
+    // about ten times its bytes.
     for (op, peak, control) in [
         ("voice.timing", timing, control_timing),
         ("voice.suggest", suggest, control_suggest),
+        ("voice.prepare", prepare, control_prepare),
+        ("voice.synthesize", synthesize, control_synthesize),
     ] {
         assert!(
             peak < control + 2 * largest,

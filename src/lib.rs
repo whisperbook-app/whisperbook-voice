@@ -1,4 +1,5 @@
 //! Artifact-scoped Voice v1 processor. JSON DTOs are intentionally independent of sibling runtimes.
+mod canonical_check;
 pub mod piper;
 pub mod reading;
 pub mod supertonic;
@@ -316,6 +317,18 @@ impl Store {
         }
         Ok(v)
     }
+    /// The bytes of a JSON artifact that passes `read_json`'s checks, made on the bytes
+    /// without decoding them into a `Value`. `None` when the canonical check cannot accept
+    /// them: the caller then decodes, so its result and errors are `read_json`'s.
+    fn canonical_bytes(&self, r: &ArtifactRef) -> Result<Option<Vec<u8>>> {
+        if r.media_type != "application/json" {
+            return Ok(None);
+        }
+        let b = self.read(r)?;
+        Ok(canonical_check::envelope(&b)
+            .is_some_and(|e| e.names(r))
+            .then_some(b))
+    }
     pub fn put(&self, schema: &str, media: &str, b: &[u8]) -> Result<ArtifactRef> {
         self.put_versioned(schema, 1, media, b)
     }
@@ -375,7 +388,8 @@ impl Store {
 /// granted nor checked: only the dereferenced set of docs/payloads.md is.
 fn verify_script_set(store: &Store, script: &Value) -> Result<()> {
     let script_value = typed(store, script, "script")?;
-    typed(store, &script_value["reading_book"], "reading_book")?;
+    // The whole book is only checked here, never decoded: it is the largest artifact.
+    checked(store, &script_value["reading_book"], "reading_book")?;
     let assignment = typed(store, &script_value["voice_assignment"], "voice_assignment")?;
     typed(store, &assignment["voice_library"], "voice_library")?;
     if let Some(pronunciations) = script_value.get("pronunciations") {
@@ -467,6 +481,99 @@ fn typed(store: &Store, r: &Value, id: &str) -> Result<Value> {
         return Err(err("invalid_artifact", format!("Expected {id}")));
     }
     store.read_json(&r)
+}
+/// The bytes of the artifact `typed` would decode, after the same checks, or `None` when
+/// they need the decoding path to decide; errors that come first are `typed`'s own.
+fn typed_bytes(store: &Store, r: &Value, id: &str) -> Result<Option<Vec<u8>>> {
+    match reference(r) {
+        Ok(r) if r.schema_id == format!("whisperbook.{id}") => store.canonical_bytes(&r),
+        _ => Ok(None),
+    }
+}
+/// `typed`'s checks, with its result and errors, without decoding the artifact.
+fn checked(store: &Store, r: &Value, id: &str) -> Result<()> {
+    if typed_bytes(store, r, id)?.is_none() {
+        typed(store, r, id)?;
+    }
+    Ok(())
+}
+/// The block `block_id` names in a reading book, the first such as the decoded book lists it.
+/// The book's bytes are checked as `typed` checks them, and only its blocks are decoded, one
+/// at a time, so the whole book is never held as a `Value` (about ten times its bytes). A
+/// book this cannot read so goes the decoding path, whose result and errors are the reference.
+fn reading_block(store: &Store, r: &Value, block_id: &Value) -> Result<Value> {
+    if let Some(block) =
+        typed_bytes(store, r, "reading_book")?.and_then(|bytes| find_block(&bytes, block_id))
+    {
+        return Ok(block);
+    }
+    let reading = typed(store, r, "reading_book")?;
+    a(&reading, "blocks")?
+        .iter()
+        .find(|b| b["block_id"] == *block_id)
+        .cloned()
+        .ok_or_else(|| err("invalid_range", "Unknown script block"))
+}
+/// The first element of a JSON object's `blocks` array whose `block_id` is `block_id`. `None`
+/// when there is no such element, no such array, or the bytes do not decode.
+fn find_block(bytes: &[u8], block_id: &Value) -> Option<Value> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Book<'a>(&'a Value);
+    impl<'de> Visitor<'de> for Book<'_> {
+        type Value = Option<Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a reading book")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "blocks" {
+                    found = map.next_value_seed(Blocks(self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    struct Blocks<'a>(&'a Value);
+    impl<'de> DeserializeSeed<'de> for Blocks<'_> {
+        type Value = Option<Value>;
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Blocks<'_> {
+        type Value = Option<Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of blocks")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut found = None;
+            while found.is_none() {
+                match seq.next_element::<Value>()? {
+                    Some(block) if block["block_id"] == *self.0 => found = Some(block),
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(found)
+        }
+    }
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let found = (&mut d).deserialize_map(Book(block_id)).ok()?;
+    d.end().ok()?;
+    found
 }
 
 #[derive(Clone)]
@@ -1020,12 +1127,8 @@ fn prepare(
     {
         return Err(err("limit_exceeded", "Empty or oversized utterance"));
     }
-    let reading = typed(store, &script["reading_book"], "reading_book")?;
-    let block = a(&reading, "blocks")?
-        .iter()
-        .find(|b| b["block_id"] == u["block_id"])
-        .ok_or_else(|| err("invalid_range", "Unknown script block"))?;
-    let block_text = s(block, "text")?;
+    let block = reading_block(store, &script["reading_book"], &u["block_id"])?;
+    let block_text = s(&block, "text")?;
     let start = u["range"]["start"]
         .as_u64()
         .ok_or_else(|| err("invalid_range", "Missing start"))? as usize;
@@ -2438,5 +2541,71 @@ mod sentence_tests {
             }
         }
         assert!(one > 10_000 && more > 5_000, "{one} {more}");
+    }
+}
+
+#[cfg(test)]
+mod reading_block_tests {
+    use super::*;
+
+    /// What prepare read before: the first block of the decoded book with this `block_id`.
+    fn decoded(book: &Value, block_id: &Value) -> Option<Value> {
+        book["blocks"]
+            .as_array()?
+            .iter()
+            .find(|b| b["block_id"] == *block_id)
+            .cloned()
+    }
+
+    #[test]
+    fn the_block_found_in_the_bytes_is_the_decoded_books() {
+        let ids = [
+            json!("b0"),
+            json!("b1"),
+            json!("b9"),
+            json!(1),
+            json!(null),
+            json!(["b0"]),
+            json!({"x":"b0"}),
+            json!("é"),
+            json!("\"q"),
+        ];
+        let books = [
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":[{"block_id":"b0","text":"First."},{"block_id":"b1","text":"Second.","language":"fr"}]}),
+            // The first of two blocks with one id; an element that is not an object; ids of
+            // other types, escapes and non-ASCII text.
+            json!({"schema_id":"whisperbook.reading_book","schema_version":2,"blocks":[7,"b0",[],{"text":"No id."},{"block_id":1,"text":"Number."},{"block_id":"b1","text":"Once \"quoted\"\n."},{"block_id":"b1","text":"Twice."},{"block_id":"é","text":"Accent 😀."},{"block_id":"\"q","text":"Quote."},{"block_id":["b0"],"text":"Array id."},{"block_id":{"x":"b0"},"text":"Object id."}],"raw_book":{"schema_id":"whisperbook.raw_book","schema_version":1,"sha256":"0","byte_length":1,"media_type":"application/json"},"z":{"blocks":[{"block_id":"b9","text":"Nested, never read."}]}}),
+            // No block is a match, an empty list, and no list at all.
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":[]}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":{"block_id":"b0"}}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":"b0"}),
+        ];
+        for book in &books {
+            let bytes = canonical(book).unwrap();
+            for id in &ids {
+                let expected = decoded(book, id);
+                assert_eq!(find_block(&bytes, id), expected, "{id} in {book}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_that_do_not_decode_find_no_block() {
+        for bytes in [
+            &b""[..],
+            b"[]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]} {}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"},]}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}],\"z\":}",
+        ] {
+            assert_eq!(
+                find_block(bytes, &json!("b0")),
+                None,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 }
