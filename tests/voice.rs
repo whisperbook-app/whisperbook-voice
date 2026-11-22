@@ -1569,3 +1569,71 @@ fn actual_piper_reading_profile_roundtrip() {
     )
     .unwrap();
 }
+
+#[test]
+fn profiles_pinned_to_earlier_labels_run_unchanged() {
+    // Every book the app has made is pinned "1.1.0"; 1.1.1 is the shipped build with the
+    // timing fix. This release runs both pins as its own.
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1"]);
+    assert!(!PRIOR_VERSIONS.contains(&VERSION));
+    let versions = [VERSION, PRIOR_VERSIONS[0], PRIOR_VERSIONS[1]];
+    let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
+    let prepared = versions.map(|version| {
+        let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
+        f.profile.adapter_version = version.into();
+        f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
+        let (result, events) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let provenance = &events.last().unwrap()["result"]["implementation_provenance"];
+        assert_eq!(provenance["adapter_version"], VERSION);
+        assert_eq!(provenance["execution_profile"]["adapter_version"], version);
+        let render = f.get(&output(&events, "render_request"));
+        let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+        (render["engine_text"].clone(), map["realization_version"].clone())
+    });
+    assert_eq!(prepared[0], prepared[1]);
+    assert_eq!(prepared[0], prepared[2]);
+    assert_eq!(prepared[0].1, reading::PROFILE);
+    let timed = versions.map(|version| {
+        let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
+        f.profile.adapter_version = version.into();
+        let render = f.prepared();
+        let (take, _) = f.synth(&render);
+        let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let timing = f.get(&output(&events, "timing"));
+        (
+            f.get(&take)["sample_frames"].clone(),
+            timing["intervals"].clone(),
+        )
+    });
+    assert_eq!(timed[0], timed[1]);
+    assert_eq!(timed[0], timed[2]);
+    // Each current entry has a twin under each earlier label, features and languages included.
+    for operation in describe()["operations"].as_array().unwrap() {
+        let profiles = operation["profiles"].as_array().unwrap();
+        let current: Vec<_> = profiles
+            .iter()
+            .filter(|p| p["adapter_version"] == VERSION)
+            .collect();
+        assert!(!current.is_empty());
+        for profile in current {
+            for version in PRIOR_VERSIONS {
+                let mut prior = profile.clone();
+                prior["adapter_version"] = json!(version);
+                assert!(profiles.contains(&prior), "{prior}");
+            }
+        }
+    }
+    // Labels this release does not run as its own stay refused.
+    let mut f = Fixture::new("diagnostic", "One sentence.", "en", "tone");
+    f.profile.adapter_version = "1.0.1".into();
+    let (result, _) = f.run(
+        "voice.prepare",
+        json!({"script":f.script,"utterance_id":"u"}),
+    );
+    assert_eq!(result.unwrap_err().code, "unsupported_profile");
+}

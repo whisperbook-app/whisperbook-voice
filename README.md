@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Rust Voice processor (version 1.1.0) that implements the five Whisperbook v1 Voice operations through a library, a CLI and a C ABI.
+Rust Voice processor (version 1.2.0) that implements the five Whisperbook v1 Voice operations through a library, a CLI and a C ABI.
 
 ```mermaid
 flowchart LR

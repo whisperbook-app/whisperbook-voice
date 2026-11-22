@@ -21,6 +21,15 @@ pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
+/// Earlier labels this release runs as its own. Two different builds were labelled 1.1.0
+/// (`936928d`, which the app shipped, and this line up to 1.2.0), and 1.1.1 is that shipped
+/// build with the timing fix. Books pinned to either keep working, run exactly as this line's
+/// 1.1.0 ran them. Only the label in the provenance and `describe` changes.
+pub const PRIOR_VERSIONS: [&str; 2] = ["1.1.0", "1.1.1"];
+/// Whether a pin selects this release's behaviour (its own label or one of [`PRIOR_VERSIONS`]).
+fn current(adapter_version: &str) -> bool {
+    adapter_version == VERSION || PRIOR_VERSIONS.contains(&adapter_version)
+}
 /// Feature token: Script version 2 carries one language per utterance and that
 /// language, not the voice-library entry's, becomes the render language.
 pub const BLOCK_LANGUAGE: &str = "reading.block_language.v1";
@@ -65,14 +74,14 @@ pub(crate) fn language_listed<S: AsRef<str>>(languages: &[S], tag: &str) -> bool
         .any(|listed| listed.as_ref().eq_ignore_ascii_case(tag))
 }
 /// Operation features an entry honours; `describe` lists them per entry and the request gate
-/// checks them. Only the current adapter version reads block languages; the diagnostic tone
+/// checks them. Only the current adapter version (and the pins it runs as its own) reads block languages; the diagnostic tone
 /// is a feature of the diagnostic profile alone.
 fn entry_features(operation: &str, profile_id: &str, adapter_version: &str) -> Vec<&'static str> {
     let mut features = vec![];
     if profile_id == "diagnostic-v1" {
         features.push("diagnostic.audio");
     }
-    if operation == "voice.prepare" && adapter_version == VERSION {
+    if operation == "voice.prepare" && current(adapter_version) {
         features.push(BLOCK_LANGUAGE);
     }
     features.push(GRANTS_DEREFERENCED);
@@ -520,6 +529,8 @@ pub fn describe() -> Value {
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
   // Each accepted non-default reading policy is its own exact profile; the default entries above are unchanged.
   let variants=profiles.iter().filter(|p|p["settings"].get("text_normalization").is_some()).flat_map(|p|reading::POLICIES.iter().skip(1).map(|policy|{let mut p=p.clone();p["settings"]["text_normalization"]=json!(policy);p}).collect::<Vec<_>>()).collect::<Vec<_>>();profiles.extend(variants);
+  // Books pinned to an earlier label this release runs as its own find their exact entry.
+  let pinned=profiles.iter().filter(|p|p["adapter_version"]==VERSION).flat_map(|p|PRIOR_VERSIONS.map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p})).collect::<Vec<_>>();profiles.extend(pinned);
   // Capability-only claims of each entry: the languages its engine speaks and the features it honours.
   for p in &mut profiles{let profile_id=p["profile_id"].as_str().unwrap().to_owned();let version=p["adapter_version"].as_str().unwrap().to_owned();p["languages"]=json!(profile_engine(&profile_id).map(engine_languages).unwrap_or(&[]));p["features"]=json!(entry_features(id,&profile_id,&version));}
   let features=if id=="voice.prepare"{json!(["diagnostic.audio",BLOCK_LANGUAGE,GRANTS_DEREFERENCED])}else{json!(["diagnostic.audio",GRANTS_DEREFERENCED])};
@@ -641,8 +652,8 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
 fn reading_enabled(p: &ExecutionProfile) -> Result<Option<&'static str>> {
     match p.settings.get("text_normalization") {
         None => Ok(None),
-        Some(value) if p.adapter_version == VERSION && p.profile_id != "diagnostic-v1" && reading::POLICIES.iter().any(|policy| value == policy) => Ok(reading::POLICIES.iter().copied().find(|policy| value == policy)),
-        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 or enfr-reading-v2 policy")),
+        Some(value) if current(&p.adapter_version) && p.profile_id != "diagnostic-v1" && reading::POLICIES.iter().any(|policy| value == policy) => Ok(reading::POLICIES.iter().copied().find(|policy| value == policy)),
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0 or later, a speech profile and the explicit enfr-reading-v1 or enfr-reading-v2 policy")),
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
@@ -652,7 +663,7 @@ fn engine(p: &ExecutionProfile) -> Result<&'static str> {
         "system-say" if !cfg!(target_os = "macos") => {
             Err(err("unsupported_profile", "system-say requires macOS"))
         }
-        "piper-vits" if p.adapter_version != VERSION => {
+        "piper-vits" if !current(&p.adapter_version) => {
             Err(err("unsupported_profile", "Unknown execution profile"))
         }
         _ => Ok(engine),
@@ -1858,8 +1869,9 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
-                .contains(&req.execution_profile.adapter_version.as_str())
+            || !(current(&req.execution_profile.adapter_version)
+                || [LEGACY_VERSION, TYPOGRAPHY_VERSION]
+                    .contains(&req.execution_profile.adapter_version.as_str()))
         {
             return Err(err(
                 "unsupported_profile",
