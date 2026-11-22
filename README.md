@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.1.0 (MIT; third-party model/runtime notices below). Implements the five v1
+Independent Rust Voice processor, version 1.2.0 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -36,7 +36,8 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.1.0"`. Every dereferenced artifact must be
+"whisperbook-voice"`, `adapter_version:"1.2.0"` (or a pin listed under Existing book
+profiles). Every dereferenced artifact must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -309,9 +310,14 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
-The 1.1.0 runtime explicitly accepts and advertises `adapter_version:1.1.0`,
-`1.0.0`, and legacy `0.1.0` execution profiles for their supported engines. A started book keeps its pinned
-profile. Legacy preparation retains the original typography-v1 transformations
+The 1.2.0 runtime explicitly accepts and advertises `adapter_version:1.2.0`,
+`1.1.1`, `1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines. A started book keeps its pinned
+profile. Pins `1.1.0` and `1.1.1` run exactly as `1.2.0`, and `describe` lists each
+1.2.0 entry under both labels too. Two different builds were labelled 1.1.0: `936928d`,
+which the Android app shipped, and this line before 1.2.0. 1.1.1 is `936928d` with
+the timing fix and a closure check made from bytes. Under a `1.1.0` pin this release
+writes the same bytes as this line's 1.1.0 did; only the runtime version in the completion
+provenance and `describe` changes. Legacy preparation retains the original typography-v1 transformations
 (including soft hyphens, zero-width characters and the original apostrophe
 handling); legacy suggestions retain the original input-order, first-voice
 proposal. Current profiles use typography-v2 and compatible voice rotation.
@@ -330,16 +336,16 @@ and exact chunk/WAV parity. It makes no subjective quality claim.
 
 ## Explicit EN/FR reading normalization
 
-Voice 1.1.0 speech profiles may opt into
+Voice speech profiles from 1.1.0 on may opt into
 `settings.text_normalization:"enfr-reading-v1"`. The setting is explicit and
 participates in profile/effective identity. Profiles 0.1.0 and 1.0.0 reject it
-and retain their previous typography behavior; 1.1.0 without the setting also
-keeps typography-v2. Diagnostic input stays verbatim and rejects the setting.
+and retain their previous typography behavior; 1.1.0 and later without the setting
+also keep typography-v2. Diagnostic input stays verbatim and rejects the setting.
 
 `enfr-reading-v2` is the same policy plus dialogue dashes: a leading `— ` or
 `– ` is dropped and a spaced mid-sentence ` — ` becomes `, ` (a single space
 after existing punctuation), in EN and FR. It is selected only by setting
-`text_normalization:"enfr-reading-v2"` on a 1.1.0 speech profile and is recorded
+`text_normalization:"enfr-reading-v2"` on a 1.1.0-or-later speech profile and is recorded
 as the `realization_version`; `enfr-reading-v1` output is unchanged.
 
 The reading policy expands bounded unsigned 64-bit integers and signed forms,
@@ -361,7 +367,7 @@ is never manufactured.
 
 ## French Piper voices
 
-`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0) uses the pinned Siwis
+`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0 or later) uses the pinned Siwis
 and Tom converted Piper archives in
 [the descriptor](models/piper-fr-siwis-tom-v1.json). Presets `siwis` and `tom`
 each use native speaker ID 0. Both exact archive references are required in the

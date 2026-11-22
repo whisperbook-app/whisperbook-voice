@@ -561,7 +561,12 @@ fn script_v1_without_the_feature_is_unchanged() {
                 payload: json!({"script":script,"utterance_id":"u"}),
                 input_artifacts: grants.clone(),
                 required_features: features,
-                execution_profile: profile("diagnostic-v1"),
+                // The render request records its profile. The digests were made under 1.1.0, so a
+                // book pinned to 1.1.0 must still get exactly these bytes.
+                execution_profile: ExecutionProfile {
+                    adapter_version: PRIOR_VERSIONS[0].into(),
+                    ..profile("diagnostic-v1")
+                },
             },
         };
         let mut out = vec![];
@@ -739,11 +744,12 @@ fn every_profile_entry_lists_its_languages_and_features() {
                 json!(["en", "fr"])
             };
             assert_eq!(p["languages"], expected, "{name}");
-            // Features follow the entry, not the operation: prior versions do not claim the
-            // block-language feature, only the diagnostic profile claims the tone.
+            // Features follow the entry, not the operation: versions before 1.1.0 do not claim
+            // the block-language feature, only the diagnostic profile claims the tone.
+            let version = p["adapter_version"].as_str().unwrap();
             assert_eq!(
                 features.contains(&json!(FEATURE)),
-                id == "voice.prepare" && p["adapter_version"] == VERSION,
+                id == "voice.prepare" && (version == VERSION || PRIOR_VERSIONS.contains(&version)),
                 "{name}"
             );
             assert_eq!(
