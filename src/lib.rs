@@ -707,6 +707,10 @@ const FILE_DIGESTS: usize = 4096;
 /// When it is full the oldest paths leave first: each passage adds a few new files, and
 /// emptying it whole made the next call hash the model pack and the runtime again.
 fn file_digest(path: &Path) -> Result<String> {
+    // Read before the file is examined: only a file that has settled is kept (see
+    // `verified::SETTLED`).
+    #[cfg(unix)]
+    let now = verified::now();
     #[cfg(unix)]
     let before = fingerprint(&fs::metadata(path).map_err(io)?);
     #[cfg(unix)]
@@ -746,6 +750,9 @@ fn file_digest(path: &Path) -> Result<String> {
         let after = fingerprint(&fs::metadata(path).map_err(io)?);
         if before != after {
             return Err(err("artifact_integrity", "File changed while hashing"));
+        }
+        if !now.is_some_and(|now| verified::settled(&after, now)) {
+            return Ok(digest);
         }
         let mut cache = VERIFIED
             .get_or_init(Default::default)

@@ -26,22 +26,49 @@ use std::{
 /// file is still this file.
 pub(super) type Fingerprint = [u64; 7];
 
-/// The fingerprint of a regular file that is not a symlink. `None` where there is no such
-/// file, and on targets without these fields, where nothing is ever trusted.
+/// How long a file must have been left unchanged before this process takes it as verified.
+/// A filesystem stamps a file from a clock that ticks: on Linux two writes inside one tick
+/// (1 to 10 ms) leave the same times. Two seconds also cover a filesystem that keeps whole
+/// seconds. The Conductor applies the same rule.
+pub(super) const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The fingerprint of a regular file that is not a symlink and has [`SETTLED`]. `None`
+/// where there is no such file, for a file changed within [`SETTLED`], and on targets
+/// without these fields, where nothing is ever trusted.
 pub(super) fn file_fingerprint(path: &Path) -> Option<Fingerprint> {
     #[cfg(unix)]
     {
+        // The clock is read first: a change made while the file is examined carries a
+        // later time, so it is never taken as settled.
+        let now = now()?;
         let metadata = std::fs::symlink_metadata(path).ok()?;
-        metadata
+        let file = metadata
             .file_type()
             .is_file()
-            .then(|| super::fingerprint(&metadata))
+            .then(|| super::fingerprint(&metadata))?;
+        settled(&file, now).then_some(file)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         None
     }
+}
+
+/// The time since the epoch, read before a file is examined.
+pub(super) fn now() -> Option<std::time::Duration> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+}
+
+/// A file whose last change, the later of its modification and change times, is at least
+/// [`SETTLED`] before `now`. A time in the future is not settled.
+pub(super) fn settled(file: &Fingerprint, now: std::time::Duration) -> bool {
+    let at =
+        |seconds: u64, nanos: u64| i128::from(seconds as i64) * 1_000_000_000 + i128::from(nanos);
+    let last = at(file[3], file[4]).max(at(file[5], file[6]));
+    now.as_nanos() as i128 - last >= SETTLED.as_nanos() as i128
 }
 
 type Key = (PathBuf, ArtifactRef);

@@ -64,7 +64,14 @@ struct Book {
     utterances: usize,
 }
 impl Book {
+    /// A book whose files have settled, as a book imported earlier has.
     fn new(blocks: usize, utterances: usize) -> Self {
+        let book = Self::fresh(blocks, utterances);
+        settle();
+        book
+    }
+    /// A book used as soon as its files are written.
+    fn fresh(blocks: usize, utterances: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path(), vec![]).unwrap();
         let mut grants = vec![];
@@ -217,6 +224,32 @@ fn a_kept_closure_still_needs_every_grant() {
     assert_eq!(noted(&book.object(&book.reading), "hashed"), hashed);
 }
 
+/// Waits until every file written so far has settled.
+fn settle() {
+    std::thread::sleep(SETTLED + std::time::Duration::from_millis(150));
+}
+
+/// A file is taken as verified only once its last change is two seconds old: a filesystem
+/// stamps files from a clock that ticks, and a rewrite inside the tick of the last change
+/// would keep the same times. As the Conductor does (its `SETTLED`).
+#[test]
+fn a_file_changed_within_two_seconds_is_checked_again() {
+    let mut book = Book::fresh(20, 3);
+    book.prepare(0).unwrap();
+    let path = book.object(&book.raw);
+    let hashed = noted(&path, "hashed");
+    book.prepare(1).unwrap();
+    assert!(
+        noted(&path, "hashed") > hashed,
+        "a fresh file is hashed again"
+    );
+    settle();
+    book.prepare(1).unwrap();
+    let hashed = noted(&path, "hashed");
+    book.prepare(2).unwrap();
+    assert_eq!(noted(&path, "hashed"), hashed, "a settled file is kept");
+}
+
 #[test]
 fn a_changed_file_is_checked_again() {
     let mut book = Book::new(20, 3);
@@ -246,7 +279,9 @@ fn a_changed_file_is_checked_again() {
             noted(&path, "hashed") > hashed,
             "the restored {member} is hashed again"
         );
-        // And kept again.
+        // And kept again, once the restored file has settled.
+        settle();
+        book.prepare(1).unwrap();
         let hashed = noted(&path, "hashed");
         book.prepare(2).unwrap();
         assert_eq!(noted(&path, "hashed"), hashed);
@@ -326,6 +361,7 @@ fn a_block_is_read_the_same_from_kept_texts_and_from_the_decoded_book() {
         .put_json(&json!({"schema_id":"whisperbook.raw_book","schema_version":1,"blocks":[]}))
         .unwrap();
     let store = Store::new(dir.path(), vec![reading.clone(), other.clone()]).unwrap();
+    settle();
     let ids = [
         json!("a"),
         json!("no-text"),
