@@ -1557,10 +1557,11 @@ fn actual_piper_reading_profile_roundtrip() {
 /// with the same settings. Only the completion provenance names the runtime.
 #[test]
 fn profiles_pinned_to_the_prior_release_run_unchanged() {
-    assert_eq!(PRIOR_VERSION, "1.1.0");
-    assert_ne!(VERSION, PRIOR_VERSION);
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1"]);
+    assert!(!PRIOR_VERSIONS.contains(&VERSION));
+    let versions = [VERSION, PRIOR_VERSIONS[0], PRIOR_VERSIONS[1]];
     let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
-    let prepared = [VERSION, PRIOR_VERSION].map(|version| {
+    let prepared = versions.map(|version| {
         let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
         f.profile.adapter_version = version.into();
         f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
@@ -1577,8 +1578,9 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
         (render["engine_text"].clone(), map["realization_version"].clone())
     });
     assert_eq!(prepared[0], prepared[1]);
+    assert_eq!(prepared[0], prepared[2]);
     assert_eq!(prepared[0].1, reading::PROFILE);
-    let timed = [VERSION, PRIOR_VERSION].map(|version| {
+    let timed = versions.map(|version| {
         let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
         f.profile.adapter_version = version.into();
         let render = f.prepared();
@@ -1592,6 +1594,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
         )
     });
     assert_eq!(timed[0], timed[1]);
+    assert_eq!(timed[0], timed[2]);
     for operation in describe()["operations"].as_array().unwrap() {
         let profiles = operation["profiles"].as_array().unwrap();
         let current: Vec<_> = profiles
@@ -1600,9 +1603,80 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
             .collect();
         assert!(!current.is_empty());
         for profile in current {
-            let mut prior = profile.clone();
-            prior["adapter_version"] = json!(PRIOR_VERSION);
-            assert!(profiles.contains(&prior), "{prior}");
+            for version in PRIOR_VERSIONS {
+                let mut prior = profile.clone();
+                prior["adapter_version"] = json!(version);
+                assert!(profiles.contains(&prior), "{prior}");
+            }
         }
     }
+}
+
+#[test]
+fn a_reading_book_that_fails_a_check_is_refused_as_when_decoded_whole() {
+    // voice.prepare reads its block from the book's bytes; whatever that cannot accept goes
+    // through decoding the whole book, so these refusals keep their codes and messages.
+    let refused = |block_id: &str, bytes: Vec<u8>, version: u32, settled: bool| {
+        let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+        let store = Store::new(f.dir.path(), vec![]).unwrap();
+        let mut reading = store
+            .put("whisperbook.reading_book", "application/json", &bytes)
+            .unwrap();
+        reading.schema_version = version;
+        let mut script = f.get(&f.script);
+        script["reading_book"] = json!(reading);
+        script["utterances"][0]["block_id"] = json!(block_id);
+        f.script = store.put_json(&script).unwrap();
+        f.grants.extend([reading, f.script.clone()]);
+        if settled {
+            std::thread::sleep(std::time::Duration::from_millis(2_300));
+        }
+        let (result, _) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        let e = result.unwrap_err();
+        (e.code, e.message)
+    };
+    let book = |blocks: Value| {
+        canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":blocks}))
+            .unwrap()
+    };
+    let good = || book(json!([{"block_id":"b","text":"Hello."}]));
+    let mut spaced = good();
+    spaced.insert(1, b' ');
+    let pair = |code: &str, message: &str| (code.to_owned(), message.to_owned());
+    for settled in [false, true] {
+        assert_eq!(
+            refused("missing", good(), 1, settled),
+            pair("invalid_range", "Unknown script block")
+        );
+        assert_eq!(
+            refused(
+                "b",
+                book(json!({"block_id":"b","text":"Hello."})),
+                1,
+                settled
+            ),
+            pair("invalid_request", "blocks must be an array")
+        );
+        assert_eq!(
+            refused("b", book(json!([{"block_id":"b","text":7}])), 1, settled),
+            pair("invalid_request", "text must be a string")
+        );
+    }
+    // Refused while the closure is checked, before any block is looked for.
+    assert_eq!(
+        refused("b", spaced, 1, false),
+        pair("invalid_artifact", "JSON input is not RFC8785 canonical")
+    );
+    assert_eq!(
+        refused("b", good(), 2, false),
+        pair("invalid_artifact", "Invalid reference version or digest")
+    );
+    let second = canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":2,"language":"en","blocks":[{"block_id":"b","text":"Hello."}]})).unwrap();
+    assert_eq!(
+        refused("b", second, 1, false),
+        pair("invalid_artifact", "Schema envelope mismatch")
+    );
 }

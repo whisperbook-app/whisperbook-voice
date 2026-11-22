@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.1.1 (MIT; third-party model/runtime notices below). Implements the five v1
+Independent Rust Voice processor, version 1.1.2 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -27,7 +27,9 @@ file is the same file (device, inode, length, modification and change times; one
 `stat` each). Every member must still be granted to the invocation at hand, and
 a changed or replaced file is read and checked in full. `voice.prepare` reads one
 block of the reading book; the block texts of a verified book are read once and
-kept the same way, for two books within 128 MiB.
+kept the same way, for two books within 128 MiB. Both read the book's bytes one block
+at a time and never decode the whole book; bytes that do not read so are decoded
+whole, with the same result and errors.
 Writes use synced temporary files and atomic no-clobber publication;
 existing unequal bytes or symlink objects are rejected.
 
@@ -43,7 +45,7 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.1.1"` (or `"1.1.0"`, run identically). All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.1.2"` (or `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -311,12 +313,14 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
-The 1.1.1 runtime explicitly accepts and advertises `adapter_version:1.1.1`,
-`1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines.
+The 1.1.2 runtime explicitly accepts and advertises `adapter_version:1.1.2`,
+`1.1.1`, `1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines.
 1.1.1 fixes 1.1.0 without changing any of its outputs: it times single sentences 1.1.0
 refused (web addresses, domains, e-mail addresses, glued ellipses) and checks references
-from their bytes. A profile pinned `1.1.0` therefore runs as one pinned `1.1.1`, and both
-are advertised with the same settings. A started book keeps its pinned
+from their bytes. 1.1.2 changes no output of 1.1.1: it reads the reading book's blocks
+from its bytes. A profile pinned `1.1.0` or `1.1.1` therefore runs as one pinned `1.1.2`,
+and all three are advertised with the same settings. Three different builds were labelled
+1.1.1 (`cbfbb7f`, `2098948`, `91c9036`). A started book keeps its pinned
 profile. Legacy preparation retains the original typography-v1 transformations
 (including soft hyphens, zero-width characters and the original apostrophe
 handling); legacy suggestions retain the original input-order, first-voice
@@ -336,10 +340,10 @@ and exact chunk/WAV parity. It makes no subjective quality claim.
 
 ## Explicit EN/FR reading normalization
 
-Voice 1.1.0 and 1.1.1 speech profiles may opt into
+Voice 1.1.0, 1.1.1 and 1.1.2 speech profiles may opt into
 `settings.text_normalization:"enfr-reading-v1"`. The setting is explicit and
 participates in profile/effective identity. Profiles 0.1.0 and 1.0.0 reject it
-and retain their previous typography behavior; 1.1.0 or 1.1.1 without the setting also
+and retain their previous typography behavior; 1.1.0 to 1.1.2 without the setting also
 keeps typography-v2. Diagnostic input stays verbatim and rejects the setting.
 
 The reading policy expands bounded unsigned 64-bit integers and signed forms,
@@ -361,7 +365,7 @@ is never manufactured.
 
 ## French Piper voices
 
-`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0 or 1.1.1) uses the pinned Siwis
+`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0 to 1.1.2) uses the pinned Siwis
 and Tom converted Piper archives in
 [the descriptor](models/piper-fr-siwis-tom-v1.json). Presets `siwis` and `tom`
 each use native speaker ID 0. Both exact archive references are required in the

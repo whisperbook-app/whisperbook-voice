@@ -158,18 +158,38 @@ pub(super) struct BlockTexts {
 }
 impl BlockTexts {
     pub(super) fn new(blocks: &[serde_json::Value]) -> Self {
-        let mut texts = HashMap::new();
-        let mut bytes = 0;
+        let mut texts = Self {
+            texts: HashMap::new(),
+            bytes: 0,
+        };
         for block in blocks {
-            if let Some(id) = block["block_id"].as_str() {
-                texts.entry(Box::from(id)).or_insert_with(|| {
-                    let text = block["text"].as_str();
-                    bytes += id.len() + text.map_or(0, str::len) + 64;
-                    text.map(Box::from)
-                });
-            }
+            texts.add(block);
         }
-        Self { texts, bytes }
+        texts
+    }
+    /// The same texts, read from a reading book's bytes one block at a time, so the book is
+    /// never held decoded. `None` where `new` over the decoded book must decide: bytes that
+    /// do not decode, or no `blocks` array.
+    pub(super) fn from_bytes(book: &[u8]) -> Option<Self> {
+        let mut texts = Self {
+            texts: HashMap::new(),
+            bytes: 0,
+        };
+        super::blocks_of(book, |block| {
+            texts.add(&block);
+            true
+        })?;
+        Some(texts)
+    }
+    fn add(&mut self, block: &serde_json::Value) {
+        if let Some(id) = block["block_id"].as_str() {
+            let bytes = &mut self.bytes;
+            self.texts.entry(Box::from(id)).or_insert_with(|| {
+                let text = block["text"].as_str();
+                *bytes += id.len() + text.map_or(0, str::len) + 64;
+                text.map(Box::from)
+            });
+        }
     }
     /// The block with this id: `None` when the book has none, `Some(None)` when its text
     /// is not a string.

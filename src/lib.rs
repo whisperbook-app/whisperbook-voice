@@ -21,10 +21,12 @@ use std::{
 
 pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The release this one fixes. A profile pinned to it runs here exactly as one pinned to
-/// `VERSION`, and `describe` advertises it with the same settings: 1.1.1 changes no output
-/// of 1.1.0, it only times sentences 1.1.0 refused and checks references from their bytes.
-pub const PRIOR_VERSION: &str = "1.1.0";
+/// The releases this one fixes. A profile pinned to either runs here exactly as one pinned to
+/// `VERSION`, and `describe` advertises each with the same settings. 1.1.1 changes no output
+/// of 1.1.0: it only times sentences 1.1.0 refused and checks references from their bytes.
+/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. Three
+/// different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and `91c9036`).
+pub const PRIOR_VERSIONS: [&str; 2] = ["1.1.0", "1.1.1"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -270,12 +272,28 @@ impl Store {
                 };
             }
         }
+        if let Some(block) = self.block_from_bytes(&r, block_id)? {
+            return s(&block, "text").map(str::to_owned);
+        }
         let book = self.read_json(&r)?;
         let block = a(&book, "blocks")?
             .iter()
             .find(|b| b["block_id"] == *block_id)
             .ok_or_else(unknown)?;
         s(block, "text").map(str::to_owned)
+    }
+    /// The block `block_id` names, found in the book's bytes after `read_json`'s checks,
+    /// without decoding the whole book. `None` where `read_json` and the search of the
+    /// decoded book must decide: no grant, bytes the canonical scan does not read, no match.
+    fn block_from_bytes(&self, r: &ArtifactRef, block_id: &Value) -> Result<Option<Value>> {
+        if r.media_type != "application/json" || !self.grants.contains(r) {
+            return Ok(None);
+        }
+        let (b, trusted) = self.read_checked(r)?;
+        if !trusted && !canonical_refs::scan(&b).is_some_and(|scan| scan.names(r)) {
+            return Ok(None);
+        }
+        Ok(find_block(&b, block_id))
     }
     /// A verified reading book's block texts, or `None` where the book must be decoded
     /// with its checks: this process did not verify it, or its file is no longer the same.
@@ -302,9 +320,17 @@ impl Store {
         }
         #[cfg(test)]
         verified::note(&path, "indexed");
-        let book: Value = serde_json::from_slice(&b).map_err(io)?;
-        drop(b);
-        let texts = Arc::new(verified::BlockTexts::new(a(&book, "blocks")?));
+        // Read one block at a time from the bytes: the decoded book would hold about ten
+        // times its bytes. Bytes that do not read so are decoded whole, with its errors.
+        let texts = match verified::BlockTexts::from_bytes(&b) {
+            Some(texts) => texts,
+            None => {
+                let book: Value = serde_json::from_slice(&b).map_err(io)?;
+                drop(b);
+                verified::BlockTexts::new(a(&book, "blocks")?)
+            }
+        };
+        let texts = Arc::new(texts);
         verified::keep_reading(&self.root, r, file, &texts);
         Ok(Some(texts))
     }
@@ -496,6 +522,70 @@ fn artifact(id: &str, fields: Value) -> Value {
     v["schema_version"] = json!(1);
     v
 }
+/// Gives `each` the elements of the `blocks` array of a JSON object's bytes, decoded one at
+/// a time, until it returns `false`. `None` when the bytes do not decode as an object or it
+/// has no `blocks` array: the whole object is never held as a `Value`.
+fn blocks_of(bytes: &[u8], mut each: impl FnMut(Value) -> bool) -> Option<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Book<'f>(&'f mut dyn FnMut(Value) -> bool);
+    impl<'de> Visitor<'de> for Book<'_> {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a reading book")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+            let mut blocks = false;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "blocks" {
+                    map.next_value_seed(Blocks(&mut *self.0))?;
+                    blocks = true;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(blocks)
+        }
+    }
+    struct Blocks<'f>(&'f mut dyn FnMut(Value) -> bool);
+    impl<'de> DeserializeSeed<'de> for Blocks<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Blocks<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of blocks")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            while let Some(block) = seq.next_element::<Value>()? {
+                if !(self.0)(block) {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let blocks = (&mut d).deserialize_map(Book(&mut each)).ok()?;
+    d.end().ok()?;
+    blocks.then_some(())
+}
+/// The first element of a JSON object's `blocks` array whose `block_id` is `block_id`, as a
+/// search of the decoded object finds it. `None` when there is none or the bytes do not read.
+fn find_block(bytes: &[u8], block_id: &Value) -> Option<Value> {
+    let mut found = None;
+    blocks_of(bytes, |block| {
+        if block["block_id"] == *block_id {
+            found = Some(block);
+            return false;
+        }
+        true
+    })?;
+    found
+}
 fn typed(store: &Store, r: &Value, id: &str) -> Result<Value> {
     let r = reference(r)?;
     if r.schema_id != format!("whisperbook.{id}") {
@@ -540,7 +630,7 @@ pub fn describe() -> Value {
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
   let prior=profiles.iter().flat_map(|p|[LEGACY_VERSION,TYPOGRAPHY_VERSION].map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p["settings"].as_object_mut().unwrap().remove("text_normalization");p})).collect::<Vec<_>>();profiles.extend(prior);
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
-  let fixed=profiles.iter().filter(|p|p["adapter_version"]==VERSION).map(|p|{let mut p=p.clone();p["adapter_version"]=json!(PRIOR_VERSION);p}).collect::<Vec<_>>();profiles.extend(fixed);
+  let fixed=profiles.iter().filter(|p|p["adapter_version"]==VERSION).flat_map(|p|PRIOR_VERSIONS.map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p})).collect::<Vec<_>>();profiles.extend(fixed);
   json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
     json!({"wire_version":"1.0.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
@@ -658,7 +748,7 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
 }
 /// Whether a profile is pinned to this release or to the one it fixes.
 fn current(adapter_version: &str) -> bool {
-    adapter_version == VERSION || adapter_version == PRIOR_VERSION
+    adapter_version == VERSION || PRIOR_VERSIONS.contains(&adapter_version)
 }
 fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
     match p.settings.get("text_normalization") {
@@ -1772,8 +1862,14 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![VERSION, PRIOR_VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
-                .contains(&req.execution_profile.adapter_version.as_str())
+            || ![
+                VERSION,
+                PRIOR_VERSIONS[0],
+                PRIOR_VERSIONS[1],
+                LEGACY_VERSION,
+                TYPOGRAPHY_VERSION,
+            ]
+            .contains(&req.execution_profile.adapter_version.as_str())
         {
             return Err(err(
                 "unsupported_profile",
@@ -2181,5 +2277,63 @@ mod sentence_tests {
             }
         }
         assert!(one > 10_000 && more > 5_000, "{one} {more}");
+    }
+}
+
+#[cfg(test)]
+mod find_block_tests {
+    use super::*;
+
+    #[test]
+    fn the_block_found_in_the_bytes_is_the_decoded_books() {
+        let ids = [
+            json!("b0"),
+            json!("b1"),
+            json!("b9"),
+            json!(1),
+            json!(null),
+            json!(["b0"]),
+            json!({"x":"b0"}),
+            json!("é"),
+            json!("\"q"),
+        ];
+        let books = [
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":[{"block_id":"b0","text":"First."},{"block_id":"b1","text":"Second.","language":"fr"}]}),
+            // The first of two blocks with one id; elements that are not objects; ids of other
+            // types, escapes and non-ASCII text; a nested `blocks` that is never read.
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":[7,"b0",[],{"text":"No id."},{"block_id":1,"text":"Number."},{"block_id":"b1","text":"Once \"quoted\"\n."},{"block_id":"b1","text":"Twice."},{"block_id":"é","text":"Accent 😀."},{"block_id":"\"q","text":"Quote."},{"block_id":["b0"],"text":"Array id."},{"block_id":{"x":"b0"},"text":"Object id."}],"raw_book":{"schema_id":"whisperbook.raw_book","schema_version":1,"sha256":"0","byte_length":1,"media_type":"application/json"},"z":{"blocks":[{"block_id":"b9","text":"Nested."}]}}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":[]}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":{"block_id":"b0"}}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":"b0"}),
+        ];
+        for book in &books {
+            let bytes = canonical(book).unwrap();
+            for id in &ids {
+                let decoded = book["blocks"]
+                    .as_array()
+                    .and_then(|blocks| blocks.iter().find(|b| b["block_id"] == *id).cloned());
+                assert_eq!(find_block(&bytes, id), decoded, "{id} in {book}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_that_do_not_decode_find_no_block() {
+        for bytes in [
+            &b""[..],
+            b"[]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]} {}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"},]}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}],\"z\":}",
+        ] {
+            assert_eq!(
+                find_block(bytes, &json!("b0")),
+                None,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 }

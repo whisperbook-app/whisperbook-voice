@@ -351,6 +351,40 @@ fn kept_texts_answer_as_a_search_of_the_decoded_book() {
 }
 
 #[test]
+fn texts_read_from_the_bytes_are_the_decoded_books() {
+    let book = |blocks: Value| {
+        crate::canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","raw_book":{"sha256":"0","byte_length":1},"blocks":blocks,"z":{"blocks":[{"block_id":"a","text":"nested, never read"}]}}))
+            .unwrap()
+    };
+    for blocks in [
+        Value::Array(awkward_blocks()),
+        json!([]),
+        json!([{"block_id":"a","text":"Once \"quoted\"\nand 😀."}]),
+    ] {
+        let decoded = BlockTexts::new(blocks.as_array().unwrap());
+        let read = BlockTexts::from_bytes(&book(blocks.clone())).unwrap();
+        assert_eq!(read.texts, decoded.texts, "{blocks}");
+        assert_eq!(read.bytes, decoded.bytes, "{blocks}");
+    }
+    // No array to read: the decoded book decides (`blocks must be an array`).
+    for bytes in [
+        crate::canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":1}))
+            .unwrap(),
+        book(json!({"block_id":"a","text":"x"})),
+        book(json!("a")),
+        b"{\"blocks\":[{\"block_id\":\"a\",\"text\":\"x\"}]".to_vec(),
+        b"{\"blocks\":[{\"block_id\":\"a\",\"text\":\"x\"}]} {}".to_vec(),
+        b"[]".to_vec(),
+    ] {
+        assert!(
+            BlockTexts::from_bytes(&bytes).is_none(),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
+#[test]
 fn a_block_is_read_the_same_from_kept_texts_and_from_the_decoded_book() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Store::new(dir.path(), vec![]).unwrap();
