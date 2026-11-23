@@ -30,9 +30,11 @@ pub(super) struct Scan {
 }
 impl Scan {
     /// The decoding path's envelope check (`Store::read_json`): `value["schema_id"]` is
-    /// the reference's and `value["schema_version"]` is 1.
+    /// the reference's and `value["schema_version"]` is the reference's, a version this release reads.
     pub(super) fn names(&self, artifact: &ArtifactRef) -> bool {
-        self.schema_id == artifact.schema_id && self.schema_version == 1
+        self.schema_id == artifact.schema_id
+            && self.schema_version == artifact.schema_version
+            && crate::known_version(&artifact.schema_id, artifact.schema_version)
     }
 }
 
