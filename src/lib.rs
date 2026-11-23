@@ -24,9 +24,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The releases this one fixes. A profile pinned to either runs here exactly as one pinned to
 /// `VERSION`, and `describe` advertises each with the same settings. 1.1.1 changes no output
 /// of 1.1.0: it only times sentences 1.1.0 refused and checks references from their bytes.
-/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. Three
+/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. 1.1.3
+/// changes no output for version-1 inputs: it also reads the version-2 genders. Three
 /// different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and `91c9036`).
-pub const PRIOR_VERSIONS: [&str; 2] = ["1.1.0", "1.1.1"];
+pub const PRIOR_VERSIONS: [&str; 3] = ["1.1.0", "1.1.1", "1.1.2"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -166,7 +167,7 @@ impl Store {
         self.read_verified(r)
     }
     fn object_path(&self, r: &ArtifactRef) -> Result<PathBuf> {
-        if r.schema_version != 1
+        if !known_version(&r.schema_id, r.schema_version)
             || r.sha256.len() != 64
             || !r
                 .sha256
@@ -362,9 +363,18 @@ impl Store {
             .collect()
     }
     pub fn put(&self, schema: &str, media: &str, b: &[u8]) -> Result<ArtifactRef> {
+        self.put_version(schema, 1, media, b)
+    }
+    fn put_version(
+        &self,
+        schema: &str,
+        version: u32,
+        media: &str,
+        b: &[u8],
+    ) -> Result<ArtifactRef> {
         let r = ArtifactRef {
             schema_id: schema.into(),
-            schema_version: 1,
+            schema_version: version,
             sha256: sha(b),
             media_type: media.into(),
             byte_length: b.len() as u64,
@@ -397,8 +407,17 @@ impl Store {
             .map_err(io)?;
         Ok(r)
     }
+    /// Writes a JSON artifact under the version it states (1 when it states none).
     pub fn put_json(&self, v: &Value) -> Result<ArtifactRef> {
-        self.put(s(v, "schema_id")?, "application/json", &canonical(v)?)
+        let version = v["schema_version"].as_u64().map_or(Ok(1), |n| {
+            u32::try_from(n).map_err(|_| err("invalid_artifact", "schema_version out of range"))
+        })?;
+        self.put_version(
+            s(v, "schema_id")?,
+            version,
+            "application/json",
+            &canonical(v)?,
+        )
     }
     fn verify_tree(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<()> {
         if seen.contains(r) || self.trust_verified(r, seen)? {
@@ -458,10 +477,23 @@ impl Store {
         Ok(true)
     }
 }
+/// Artifact versions this release reads: version 2 of cast_candidates and voice_library
+/// (genders, whisperbook-contracts `cast.candidate_gender.v1`), version 1 of the rest.
+pub fn known_version(schema_id: &str, version: u32) -> bool {
+    version == 1
+        || (version == 2
+            && matches!(
+                schema_id,
+                "whisperbook.cast_candidates" | "whisperbook.voice_library"
+            ))
+}
 /// `bytes` of a verified JSON reference, decoded after its envelope and canonical form.
 fn decode_json(r: &ArtifactRef, bytes: &[u8]) -> Result<Value> {
     let v: Value = serde_json::from_slice(bytes).map_err(io)?;
-    if v["schema_id"] != r.schema_id || v["schema_version"] != 1 {
+    if v["schema_id"] != r.schema_id
+        || v["schema_version"] != r.schema_version
+        || !known_version(&r.schema_id, r.schema_version)
+    {
         return Err(err("invalid_artifact", "Schema envelope mismatch"));
     }
     if canonical(&v)? != bytes {
@@ -623,8 +655,8 @@ impl Limits {
 
 pub fn describe() -> Value {
     let profile = |id: &str| json!({"profile_id":id,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":[],"settings":{}});
-    let operations=[("voice.suggest",vec!["cast_candidates","voice_library"],vec!["voice_assignment"]),("voice.prepare",vec!["script"],vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["render_request"],vec!["take","audio_bytes"]),("voice.timing",vec!["take","render_request"],vec!["timing"]),("voice.export",vec!["script","take","timing"],vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,inputs,outputs)|{
-  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":[1]});
+    let operations=[("voice.suggest",vec!["cast_candidates","voice_library"],vec!["voice_assignment"]),("voice.prepare",vec!["script","voice_library"],vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["render_request"],vec!["take","audio_bytes"]),("voice.timing",vec!["take","render_request"],vec!["timing"]),("voice.export",vec!["script","take","timing"],vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,inputs,outputs)|{
+  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":if matches!(name,"cast_candidates"|"voice_library"){json!([1,2])}else{json!([1])}});
   let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE});
   let mut profiles=vec![neural,profile("diagnostic-v1")];if cfg!(target_os="macos"){profiles.push(profile("system-say-v1"));}profiles.push(profile("external-native-v1"));
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
@@ -934,6 +966,18 @@ fn profile_hash(store: &Store, p: &ExecutionProfile) -> Result<String> {
     Ok(sha(&canonical(&json!({"profile":p,"source":source}))?))
 }
 
+/// A gender as cast_candidates and voice_library version 2 give it; anything else, and every
+/// version-1 artifact, is unknown.
+fn gender(v: &Value) -> &str {
+    match v["gender"].as_str() {
+        Some(g @ ("female" | "male")) => g,
+        _ => "unknown",
+    }
+}
+/// The rule of whisperbook-contracts protocol.md, "Voices by gender": the narrator by the
+/// storyteller's gender, women and men on voices of their own gender in turn, everyone
+/// else on the other voices in turn. With every gender unknown, as with version-1 inputs,
+/// it is the 1.1.0 rule: the first voice narrates and the others take turns.
 fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<ArtifactRef>> {
     shape(p, &["cast_candidates", "voice_library"])?;
     let cast = typed(store, &p["cast_candidates"], "cast_candidates")?;
@@ -942,7 +986,6 @@ fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<A
     let first = voices
         .first()
         .ok_or_else(|| err("unsupported_voice", "Empty voice library"))?;
-    let voice_id = s(first, "voice_id")?;
     let language = s(first, "language")?.split('-').next().unwrap();
     let mut voice_ids = HashSet::new();
     let mut compatible = vec![];
@@ -958,35 +1001,88 @@ fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<A
             && s(voice, "language")?.split('-').next() == Some(language)
             && voice["model_assets"] == first["model_assets"]
         {
-            compatible.push(id);
+            compatible.push((id, gender(voice)));
         }
     }
-    let characters = if profile.adapter_version == LEGACY_VERSION {
-        &compatible[..1]
-    } else if compatible.len() > 1 {
-        &compatible[1..]
-    } else {
-        &compatible[..]
-    };
     let mut candidates = a(&cast, "candidates")?
         .iter()
-        .map(|c| s(c, "candidate_id"))
+        .map(|c| Ok((s(c, "candidate_id")?, gender(c))))
         .collect::<Result<Vec<_>>>()?;
-    if profile.adapter_version != LEGACY_VERSION {
+    let legacy = profile.adapter_version == LEGACY_VERSION;
+    if !legacy {
         candidates.sort_unstable();
     }
     let mut unique = HashSet::new();
     if candidates
         .iter()
-        .any(|id| id.is_empty() || !unique.insert(*id))
+        .any(|(id, _)| id.is_empty() || !unique.insert(*id))
     {
         return Err(err(
             "invalid_request",
             "Candidate IDs must be nonempty and unique",
         ));
     }
-    let assignments = candidates.iter().enumerate().map(|(i, id)| json!({"speaker_kind":"candidate","candidate_id":id,"voice_id":characters[i % characters.len()]})).collect::<Vec<_>>();
-    Ok(vec![store.put_json(&artifact("voice_assignment",json!({"cast_candidates":p["cast_candidates"],"voice_library":p["voice_library"],"assignments":assignments,"narrator_voice_id":voice_id})))?])
+    let storyteller = match cast["storyteller_gender"].as_str() {
+        Some(g @ ("female" | "male")) => g,
+        _ => "unknown",
+    };
+    // 0.1.0 read every character with the narrator's voice; it stays so.
+    let narrator = if legacy {
+        s(first, "voice_id")?
+    } else {
+        compatible
+            .iter()
+            .find(|(_, g)| storyteller != "unknown" && *g == storyteller)
+            .map(|(id, _)| *id)
+            .unwrap_or(s(first, "voice_id")?)
+    };
+    let all: Vec<&str> = compatible.iter().map(|(id, _)| *id).collect();
+    let pool: Vec<&str> = if legacy {
+        all[..1].to_vec()
+    } else {
+        match all
+            .iter()
+            .copied()
+            .filter(|id| *id != narrator)
+            .collect::<Vec<_>>()
+        {
+            rest if rest.is_empty() => all.clone(),
+            rest => rest,
+        }
+    };
+    let mut chosen: HashMap<&str, &str> = HashMap::new();
+    if !legacy {
+        fn of<'a>(ids: &[&'a str], compatible: &[(&str, &str)], wanted: &str) -> Vec<&'a str> {
+            ids.iter()
+                .copied()
+                .filter(|id| compatible.iter().any(|(v, g)| v == id && *g == wanted))
+                .collect()
+        }
+        for wanted in ["female", "male"] {
+            let own = match of(&pool, &compatible, wanted) {
+                v if v.is_empty() => of(&all, &compatible, wanted),
+                v => v,
+            };
+            if own.is_empty() {
+                continue;
+            }
+            for (i, (id, _)) in candidates.iter().filter(|(_, g)| *g == wanted).enumerate() {
+                chosen.insert(id, own[i % own.len()]);
+            }
+        }
+    }
+    let mut rest = 0;
+    let assignments = candidates
+        .iter()
+        .map(|(id, _)| {
+            let voice = *chosen.entry(id).or_insert_with(|| {
+                rest += 1;
+                pool[(rest - 1) % pool.len()]
+            });
+            json!({"speaker_kind":"candidate","candidate_id":id,"voice_id":voice})
+        })
+        .collect::<Vec<_>>();
+    Ok(vec![store.put_json(&artifact("voice_assignment",json!({"cast_candidates":p["cast_candidates"],"voice_library":p["voice_library"],"assignments":assignments,"narrator_voice_id":narrator})))?])
 }
 /// Normative synthesis identity; provenance-only script/map/logical voice IDs are excluded.
 pub fn synthesis_projection(
@@ -1862,14 +1958,9 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![
-                VERSION,
-                PRIOR_VERSIONS[0],
-                PRIOR_VERSIONS[1],
-                LEGACY_VERSION,
-                TYPOGRAPHY_VERSION,
-            ]
-            .contains(&req.execution_profile.adapter_version.as_str())
+            || !([VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
+                .contains(&req.execution_profile.adapter_version.as_str())
+                || PRIOR_VERSIONS.contains(&req.execution_profile.adapter_version.as_str()))
         {
             return Err(err(
                 "unsupported_profile",

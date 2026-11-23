@@ -1557,9 +1557,9 @@ fn actual_piper_reading_profile_roundtrip() {
 /// with the same settings. Only the completion provenance names the runtime.
 #[test]
 fn profiles_pinned_to_the_prior_release_run_unchanged() {
-    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1"]);
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2"]);
     assert!(!PRIOR_VERSIONS.contains(&VERSION));
-    let versions = [VERSION, PRIOR_VERSIONS[0], PRIOR_VERSIONS[1]];
+    let versions = [VERSION, PRIOR_VERSIONS[0], PRIOR_VERSIONS[1], PRIOR_VERSIONS[2]];
     let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
     let prepared = versions.map(|version| {
         let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
@@ -1579,6 +1579,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     });
     assert_eq!(prepared[0], prepared[1]);
     assert_eq!(prepared[0], prepared[2]);
+    assert_eq!(prepared[0], prepared[3]);
     assert_eq!(prepared[0].1, reading::PROFILE);
     let timed = versions.map(|version| {
         let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
@@ -1595,6 +1596,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     });
     assert_eq!(timed[0], timed[1]);
     assert_eq!(timed[0], timed[2]);
+    assert_eq!(timed[0], timed[3]);
     for operation in describe()["operations"].as_array().unwrap() {
         let profiles = operation["profiles"].as_array().unwrap();
         let current: Vec<_> = profiles
