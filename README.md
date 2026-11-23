@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.1.2 (MIT; third-party model/runtime notices below). Implements the five v1
+Independent Rust Voice processor, version 1.1.4 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -39,13 +39,13 @@ existing unequal bytes or symlink objects are rejected.
 | --- | --- | --- |
 | `voice.suggest` | `{cast_candidates,voice_library}` | Stable compatible-voice rotation by candidate ID; first library voice reserved for narrator. |
 | `voice.prepare` | `{script,utterance_id}` | Verify frozen text/range/voice/assets; produce RenderRequest and intended RealizedTextMap. |
-| `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; emit committed PCM chunks and a fresh TakeManifest with WAV audio. |
+| `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; store the passage once as WAV audio named by a fresh TakeManifest. |
 | `voice.timing` | `{take,render_request}` | Exact utterance bounds for a single sentence; typed unsupported for multiple sentences. A terminator ends a sentence only where whitespace and then more text that does not go on in lower case follow it, so web addresses, domains, e-mail addresses, decimals, glued ellipses and recognized EN/FR title abbreviations stay within one sentence. |
 | `voice.export` | `{script,takes,timings,format:"wav"}` | Exactly ordered explicit takes, frozen script pauses, timing digest validation, WAV and manifest. |
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.1.2"` (or `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.1.4"` (or `"1.1.2"`, `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -202,10 +202,12 @@ changes therefore preserve reusable effective speech work. Explicit regeneration
 changes identity. Every synthesis attempt still produces a fresh random take ID,
 even when exact audio bytes happen to match.
 
-Current native engines buffer a complete utterance before delivering durable
-200 ms PCM chunks. This is a streaming event interface, not a claim of realtime
-or incremental model inference. Chunks are committed before their event, use
-per-channel sample frames, and concatenate byte-for-byte to the final WAV PCM.
+Current native engines buffer a complete utterance, and the take's WAV is its only
+stored audio. Until 1.1.4, synthesize also stored every 200 ms of that PCM as its own
+`audio/pcm` object and announced it in an `audio_chunk` event. No host read them (the
+C ABI returns all events when the call ends, and hosts take the completed result), no
+take named them, and they doubled each passage's bytes; see "Stored audio" below.
+`audio_chunk` stays an optional contract event; this adapter no longer emits it.
 There is no late trimming, gain or timeline-changing encoding. One request is one
 utterance; batching does not fuse utterances. Export appends explicit script
 pauses and requires matching sample rates; it never silently resamples or picks
@@ -221,6 +223,35 @@ Empty pronunciation entries and empty context are accepted. Export additionally
 validates confidence/granularity/method and monotonic UTF-8 text ranges alongside
 monotonic audio intervals.
 
+## Stored audio
+
+From 1.1.4 a synthesized passage adds two objects to the store: its take and its WAV.
+Before, it also added one `audio/pcm` object per 200 ms, named only by an `audio_chunk`
+event. On the owner's phone about 90,000 of them (17,640 bytes each, 200 ms at 44.1 kHz)
+had built up; only Android's mark-and-sweep after a book is deleted removed them.
+
+`tests/chapter_storage.rs` measures one prepared chapter on the host: 150 distinct
+synthetic one-sentence passages (575.7 s of speech) through `voice.prepare`,
+`voice.synthesize` and `voice.timing`, with macOS `say` (Samantha) at 44.1 kHz:
+
+| Objects the store gained | 1.1.2 | 1.1.4 |
+| --- | --- | --- |
+| 200 ms `audio/pcm` chunks | 2,556 objects, 43,739,764 bytes | none |
+| Take WAVs | 150, 50,784,916 bytes | 150, 50,784,916 bytes |
+| Takes, render requests, realized text maps, timings | 600, 1,294,086 bytes | 600, 1,294,086 bytes |
+| Total | 3,306 objects, 95,818,766 bytes | 750 objects, 52,079,002 bytes |
+
+The chunks were 45.6% of the chapter's Voice bytes and 77.3% of its objects. They are
+less than the WAVs' PCM because identical chunks, such as silence, share one object.
+Every other object is byte-for-byte the same. Each object is also two `fsync`s; total
+synthesize time was 146.1 s on 1.1.2 and 122.4 s on 1.1.4, one run each with `say`'s
+own time included, so not a benchmark. The share counts Voice's objects only, not the
+Conductor's, Cast's or Document's for the same chapter.
+
+```sh
+cargo test --release --locked --test chapter_storage -- --ignored --nocapture
+```
+
 ## Host integration and verification
 
 `execute` exposes cancellation and limits to Rust hosts. `execute_json` handles
@@ -233,7 +264,7 @@ otherwise explicit `invalid-execution` / `invalid-attempt` sentinel IDs.
 
 Protocol tests cover UTF-8 EN/FR maps, rates/ranges, unsupported semantics,
 transitive grants/integrity, no-clobber storage, pinned native-process drift and
-timeouts, cancellation, chunk/WAV parity, fresh take IDs, forged render rejection,
+timeouts, cancellation, audio stored once per take, fresh take IDs, forged render rejection,
 stale timing, frozen exports, identity reuse and C ABI failures. The explicit
 macOS speech smoke is run separately:
 
@@ -256,8 +287,8 @@ VOICE_SMOKE_OUTPUT=/host/review/audio \
   cargo test --release --locked actual_supertonic_speech_en_fr -- --ignored
 ```
 
-This runs English and French model inference, verifies exact chunk/WAV PCM
-parity, distinct take IDs, warm session reuse, idle release and frozen export,
+This runs English and French model inference, verifies that no chunk is
+announced, distinct take IDs, warm session reuse, idle release and frozen export,
 and writes two WAVs plus measured JSON. No listening or narration-quality
 judgment is inferred from those checks. Unit tests additionally verify runtime
 drift, runtime inclusion in synthesis identity, setting bounds and that cached
@@ -288,7 +319,7 @@ out-of-range float samples saturate, and published PCM is measured afterwards.
 No gain, trimming or silence removal changes the emitted timeline.
 
 Non-diagnostic speech below 50 ms or with peak magnitude at most 3 fails before
-any chunk/take publication. The existing wire category is `unavailable`,
+any take publication. The existing wire category is `unavailable`,
 `retryable:true`, and the precise message starts `audio_quality:`. These are
 conservative signal guards, not a phonetic or intelligibility assessment.
 `quality_observations` contains measured values under `audio_signal_measurements`.
@@ -313,13 +344,15 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
-The 1.1.2 runtime explicitly accepts and advertises `adapter_version:1.1.2`,
+The 1.1.4 runtime explicitly accepts and advertises `adapter_version:1.1.4`, `1.1.2`,
 `1.1.1`, `1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines.
 1.1.1 fixes 1.1.0 without changing any of its outputs: it times single sentences 1.1.0
 refused (web addresses, domains, e-mail addresses, glued ellipses) and checks references
 from their bytes. 1.1.2 changes no output of 1.1.1: it reads the reading book's blocks
-from its bytes. A profile pinned `1.1.0` or `1.1.1` therefore runs as one pinned `1.1.2`,
-and all three are advertised with the same settings. Three different builds were labelled
+from its bytes. 1.1.4 writes the same artifacts as 1.1.2 and no longer stores 200 ms
+chunks. A profile pinned `1.1.0`, `1.1.1` or `1.1.2` therefore runs as one pinned `1.1.4`,
+and all four are advertised with the same settings. 1.1.3 is `feature/gendered-voices`,
+not on this line. Three different builds were labelled
 1.1.1 (`cbfbb7f`, `2098948`, `91c9036`). A started book keeps its pinned
 profile. Legacy preparation retains the original typography-v1 transformations
 (including soft hyphens, zero-width characters and the original apostrophe
@@ -336,14 +369,14 @@ To run real model coverage across all ten presets in both EN and FR, use the
 same explicit asset/runtime environment as the neural smoke above and select
 `actual_supertonic_all_presets_en_fr -- --ignored`. The test writes twenty WAVs
 and `all-presets-smoke.json` with signal measurements, elapsed synthesis time
-and exact chunk/WAV parity. It makes no subjective quality claim.
+and that no chunk is announced. It makes no subjective quality claim.
 
 ## Explicit EN/FR reading normalization
 
-Voice 1.1.0, 1.1.1 and 1.1.2 speech profiles may opt into
+Voice 1.1.0 to 1.1.4 speech profiles may opt into
 `settings.text_normalization:"enfr-reading-v1"`. The setting is explicit and
 participates in profile/effective identity. Profiles 0.1.0 and 1.0.0 reject it
-and retain their previous typography behavior; 1.1.0 to 1.1.2 without the setting also
+and retain their previous typography behavior; 1.1.0 to 1.1.4 without the setting also
 keeps typography-v2. Diagnostic input stays verbatim and rejects the setting.
 
 The reading policy expands bounded unsigned 64-bit integers and signed forms,
@@ -365,7 +398,7 @@ is never manufactured.
 
 ## French Piper voices
 
-`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0 to 1.1.2) uses the pinned Siwis
+`piper-fr-v1` (`engine_id:"piper-vits"`, adapter 1.1.0 to 1.1.4) uses the pinned Siwis
 and Tom converted Piper archives in
 [the descriptor](models/piper-fr-siwis-tom-v1.json). Presets `siwis` and `tom`
 each use native speaker ID 0. Both exact archive references are required in the
@@ -422,8 +455,8 @@ legacy phonemizer's global state across voice changes.
 
 The focused real-model test is `actual_piper_reading_profile_roundtrip`, supplied
 with `VOICE_PIPER_ARCHIVES`, `VOICE_PIPER_RUNTIME`, `VOICE_PIPER_DEPENDENCY` and
-`VOICE_SMOKE_OUTPUT`. It covers both voices, numbers/years/percentages, exact
-chunk/WAV and export/pause parity, timing, verified archive staging and reuse
+`VOICE_SMOKE_OUTPUT`. It covers both voices, numbers/years/percentages, no announced
+chunk, export/pause parity, timing, verified archive staging and reuse
 after idle release. Supplying the existing `VOICE_NEURAL_*` environment also
 keeps a Supertonic model loaded while both French voices run. These are host
 model checks; they do not establish app end-to-end behavior or intelligibility.

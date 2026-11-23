@@ -24,9 +24,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The releases this one fixes. A profile pinned to either runs here exactly as one pinned to
 /// `VERSION`, and `describe` advertises each with the same settings. 1.1.1 changes no output
 /// of 1.1.0: it only times sentences 1.1.0 refused and checks references from their bytes.
-/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. Three
-/// different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and `91c9036`).
-pub const PRIOR_VERSIONS: [&str; 2] = ["1.1.0", "1.1.1"];
+/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. 1.1.4
+/// writes the same artifacts as 1.1.2, but synthesize no longer stores and announces each 0.2 s
+/// of a passage as its own audio/pcm object. 1.1.3 is `feature/gendered-voices`, not on this
+/// line. Three different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and `91c9036`).
+pub const PRIOR_VERSIONS: [&str; 3] = ["1.1.0", "1.1.1", "1.1.2"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -1520,7 +1522,6 @@ fn synthesize(
     p: &Value,
     profile: &ExecutionProfile,
     limits: &Limits,
-    emit: &mut impl FnMut(Value),
     features: &[String],
 ) -> Result<Vec<ArtifactRef>> {
     shape(p, &["render_request"])?;
@@ -1543,17 +1544,11 @@ fn synthesize(
     if r["engine_id"] != "diagnostic" {
         speech_guard(&pcm, rate)?;
     }
-    // The engine's complete immutable PCM is the timeline. Commit each exact chunk before announcing it.
-    let mut start = 0;
-    for chunk in pcm.chunks((rate as usize / 5).max(1)) {
-        limits.check()?;
-        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let audio = store.put("whisperbook.audio_bytes", "audio/pcm", &bytes)?;
-        emit(
-            json!({"type":"audio_chunk","audio":audio,"sample_range":{"sample_rate":rate,"start_frame":start,"end_frame":start+chunk.len()},"channels":1,"encoding":"pcm_s16le","durability":"committed"}),
-        );
-        start += chunk.len();
-    }
+    // The take's WAV is the passage's only stored audio. Until 1.1.4 every 0.2 s of it was also
+    // stored as its own audio/pcm object and announced in an audio_chunk event. Nothing read
+    // them: the engine returns the whole passage before any chunk exists, hosts take the
+    // completed result, and no take names a chunk, so they doubled each passage's bytes.
+    limits.check()?;
     let audio = store.put("whisperbook.audio_bytes", "audio/wav", &wav(&pcm, rate)?)?;
     let take=store.put_json(&artifact("take",json!({"render_request":p["render_request"],"audio":audio,"take_id":uuid::Uuid::new_v4().to_string(),"sample_rate":rate,"channels":1,"sample_frames":pcm.len(),"encoding":"wav","variant_id":r["variant_id"]})))?;
     Ok(vec![take, audio])
@@ -1862,14 +1857,9 @@ pub fn execute(
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![
-                VERSION,
-                PRIOR_VERSIONS[0],
-                PRIOR_VERSIONS[1],
-                LEGACY_VERSION,
-                TYPOGRAPHY_VERSION,
-            ]
-            .contains(&req.execution_profile.adapter_version.as_str())
+            || !([VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
+                .contains(&req.execution_profile.adapter_version.as_str())
+                || PRIOR_VERSIONS.contains(&req.execution_profile.adapter_version.as_str()))
         {
             return Err(err(
                 "unsupported_profile",
@@ -1914,7 +1904,6 @@ pub fn execute(
                 &req.payload,
                 &req.execution_profile,
                 &limits,
-                &mut event,
                 &req.required_features,
             )?,
             "voice.timing" => timing(&store, &req.payload)?,

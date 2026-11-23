@@ -162,14 +162,9 @@ impl Fixture {
         let mut events = vec![];
         let result = execute(&inv, self.dir.path(), Limits::default(), |e| events.push(e));
         for e in &events {
-            if e["type"] == "artifact" || e["type"] == "audio_chunk" {
-                let r: ArtifactRef = serde_json::from_value(if e["type"] == "artifact" {
-                    e["artifact"].clone()
-                } else {
-                    e["audio"].clone()
-                })
-                .unwrap();
-                self.grants.push(r);
+            if e["type"] == "artifact" {
+                self.grants
+                    .push(serde_json::from_value(e["artifact"].clone()).unwrap());
             }
         }
         (result, events)
@@ -244,15 +239,7 @@ fn actual_supertonic_speech_en_fr() {
         let pcm: Vec<i16> = reader.samples::<i16>().map(|v| v.unwrap()).collect();
         assert_eq!(reader.spec().sample_rate, 44100);
         assert!(pcm.len() > 44100 && pcm.iter().any(|x| i32::from(*x).abs() > 100));
-        let mut chunks = Vec::new();
-        for e in events.iter().filter(|e| e["type"] == "audio_chunk") {
-            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
-            chunks.extend(store.read(&r).unwrap());
-        }
-        assert_eq!(
-            chunks,
-            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-        );
+        assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
         f.run(
             "voice.export",
             json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
@@ -263,7 +250,7 @@ fn actual_supertonic_speech_en_fr() {
             std::path::Path::new(&output_dir).join(format!("supertonic3-{language}.wav"));
         std::fs::write(wav_path, wav_bytes).unwrap();
         let measurements = measure_audio(&pcm, 44100).unwrap();
-        report.push(json!({"measurements":measurements,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"chunk_wav_parity":true,"subjective_quality":"not assessed"}));
+        report.push(json!({"measurements":measurements,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"audio_chunk_events":0,"subjective_quality":"not assessed"}));
         wb_voice_release_models();
         assert!(
             stage_names().is_empty(),
@@ -336,31 +323,42 @@ fn signal_measurements_handle_full_scale_negative_pcm_and_report_exact_metrics()
         .any(|q| q["code"] == "audio_signal_measurements"));
 }
 #[test]
-fn durable_chunks_equal_final_pcm_and_takes_have_attempt_identity() {
+fn synthesis_stores_only_its_take_and_wav_and_takes_have_attempt_identity() {
     let mut f = Fixture::new("diagnostic", "Bonjour le monde !", "fr", "tone");
     let render = f.prepared();
+    let objects = |f: &Fixture| {
+        std::fs::read_dir(f.dir.path().join("objects"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = objects(&f);
     let (take, events) = f.synth(&render);
-    let take_json = f.get(&take);
-    let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
-    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
-    let bytes = store.read(&audio).unwrap();
-    let mut wav = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
-    let final_pcm: Vec<i16> = wav.samples::<i16>().map(|s| s.unwrap()).collect();
-    let mut pcm = vec![];
-    let mut end = 0;
+    let types: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["progress", "artifact", "artifact", "completed"]);
     for (seq, e) in events.iter().enumerate() {
         assert_eq!(e["sequence"], seq);
-        if e["type"] == "audio_chunk" {
-            assert_eq!(e["sample_range"]["start_frame"], end);
-            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
-            let b = store.read(&r).unwrap();
-            assert_eq!(sha(&b), r.sha256);
-            pcm.extend(b.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
-            end = e["sample_range"]["end_frame"].as_u64().unwrap();
-        }
     }
-    assert_eq!(pcm, final_pcm);
-    assert_eq!(end, final_pcm.len() as u64);
+    let take_json = f.get(&take);
+    let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+    assert_eq!(audio.media_type, "audio/wav");
+    // The passage's audio is stored once: the store gains its take and its WAV, nothing else.
+    // Until 1.1.4 it also gained one audio/pcm object per 0.2 s, here two.
+    let mut expected = vec![take.sha256.clone(), audio.sha256.clone()];
+    expected.sort();
+    assert_eq!(
+        objects(&f).difference(&before).cloned().collect::<Vec<_>>(),
+        expected
+    );
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let wav = hound::WavReader::new(std::io::Cursor::new(store.read(&audio).unwrap())).unwrap();
+    let rate = take_json["sample_rate"].as_u64().unwrap();
+    assert_eq!(u64::from(wav.spec().sample_rate), rate);
+    assert_eq!(take_json["sample_frames"], u64::from(wav.duration()));
+    assert!(
+        u64::from(wav.duration()) > rate / 5,
+        "longer than one former chunk"
+    );
     let (take2, _) = f.synth(&render);
     assert_ne!(f.get(&take)["take_id"], f.get(&take2)["take_id"]);
     assert_eq!(
@@ -1146,25 +1144,13 @@ fn actual_supertonic_all_presets_en_fr() {
                 .collect::<Vec<_>>();
             let measurements = measure_audio(&pcm, reader.spec().sample_rate).unwrap();
             assert!(measurements.duration_seconds > 0.5 && measurements.duration_seconds < 60.0);
-            let chunks = events
-                .iter()
-                .filter(|e| e["type"] == "audio_chunk")
-                .flat_map(|e| {
-                    store
-                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                chunks,
-                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-            );
+            assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
             std::fs::write(
                 std::path::Path::new(&output_dir).join(format!("preset-{preset}-{language}.wav")),
                 wav,
             )
             .unwrap();
-            report.push(json!({"language":language,"preset_id":preset.to_string(),"text":text,"measurements":measurements,"synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+            report.push(json!({"language":language,"preset_id":preset.to_string(),"text":text,"measurements":measurements,"synthesis_ms":elapsed,"audio_sha256":audio.sha256,"audio_chunk_events":0,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
         }
         wb_voice_release_models();
     }
@@ -1362,19 +1348,7 @@ fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
             .samples::<i16>()
             .map(|x| x.unwrap())
             .collect::<Vec<_>>();
-        let chunks = events
-            .iter()
-            .filter(|e| e["type"] == "audio_chunk")
-            .flat_map(|e| {
-                store
-                    .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            chunks,
-            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-        );
+        assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
         let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
         let export_bytes = store.read(&exported).unwrap();
         let mut export_reader = hound::WavReader::new(std::io::Cursor::new(&export_bytes)).unwrap();
@@ -1390,7 +1364,7 @@ fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
             bytes,
         )
         .unwrap();
-        report.push(json!({"language":language,"text":text,"measurements":measure_audio(&pcm,44100).unwrap(),"timing":timing,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"subjective_quality":"not assessed"}));
+        report.push(json!({"language":language,"text":text,"measurements":measure_audio(&pcm,44100).unwrap(),"timing":timing,"audio_chunk_events":0,"export_pcm_plus_exact_pause":true,"subjective_quality":"not assessed"}));
         wb_voice_release_models();
     }
     std::fs::write(
@@ -1506,19 +1480,7 @@ fn actual_piper_reading_profile_roundtrip() {
                 .collect::<Vec<_>>();
             let measured = measure_audio(&pcm, 44100).unwrap();
             assert!(measured.duration_seconds > 0.2 && measured.duration_seconds < 60.0);
-            let chunks = events
-                .iter()
-                .filter(|e| e["type"] == "audio_chunk")
-                .flat_map(|e| {
-                    store
-                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                chunks,
-                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-            );
+            assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
             let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
             let mut reader =
                 hound::WavReader::new(std::io::Cursor::new(store.read(&exported).unwrap()))
@@ -1535,7 +1497,7 @@ fn actual_piper_reading_profile_roundtrip() {
                 bytes,
             )
             .unwrap();
-            report.push(json!({"preset_id":preset,"source_text":text,"engine_text":rendered["engine_text"],"measurements":measured,"prepare_and_synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"simultaneous_supertonic_loaded":english.is_some(),"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+            report.push(json!({"preset_id":preset,"source_text":text,"engine_text":rendered["engine_text"],"measurements":measured,"prepare_and_synthesis_ms":elapsed,"audio_sha256":audio.sha256,"audio_chunk_events":0,"export_pcm_plus_exact_pause":true,"simultaneous_supertonic_loaded":english.is_some(),"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
         }
     }
     wb_voice_release_models();
@@ -1557,9 +1519,14 @@ fn actual_piper_reading_profile_roundtrip() {
 /// with the same settings. Only the completion provenance names the runtime.
 #[test]
 fn profiles_pinned_to_the_prior_release_run_unchanged() {
-    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1"]);
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2"]);
     assert!(!PRIOR_VERSIONS.contains(&VERSION));
-    let versions = [VERSION, PRIOR_VERSIONS[0], PRIOR_VERSIONS[1]];
+    let versions = [
+        VERSION,
+        PRIOR_VERSIONS[0],
+        PRIOR_VERSIONS[1],
+        PRIOR_VERSIONS[2],
+    ];
     let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
     let prepared = versions.map(|version| {
         let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
@@ -1579,6 +1546,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     });
     assert_eq!(prepared[0], prepared[1]);
     assert_eq!(prepared[0], prepared[2]);
+    assert_eq!(prepared[0], prepared[3]);
     assert_eq!(prepared[0].1, reading::PROFILE);
     let timed = versions.map(|version| {
         let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
@@ -1595,6 +1563,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     });
     assert_eq!(timed[0], timed[1]);
     assert_eq!(timed[0], timed[2]);
+    assert_eq!(timed[0], timed[3]);
     for operation in describe()["operations"].as_array().unwrap() {
         let profiles = operation["profiles"].as_array().unwrap();
         let current: Vec<_> = profiles
