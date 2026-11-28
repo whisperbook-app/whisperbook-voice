@@ -29,7 +29,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// version-2 genders. 1.1.4 (`fix/no-chunk-objects`) writes the same artifacts as 1.1.2, but
 /// synthesize no longer stores and announces each 0.2 s of a passage as its own audio/pcm
 /// object. 1.1.5 is both. Three different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and
-/// `91c9036`).
+/// `91c9036`). 1.3.0 trims Supertonic's silence and times a passage of several sentences, and
+/// every pin listed here runs as 1.3.0: the app is not public and keeps no compatibility with
+/// earlier books (owner, 2026-11-28). 1.3.0 follows 1.1.5; the 1.2.0 label belongs to another
+/// line (`fix/main-verify-memory-1.2.0`, on `main`).
 pub const PRIOR_VERSIONS: [&str; 3] = ["1.1.0", "1.1.1", "1.1.2"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
@@ -1683,9 +1686,17 @@ const OPENERS: [char; 10] = ['"', '\'', '«', '“', '‘', '(', '[', '{', '—'
 /// decimal or a glued ellipsis end nothing. It is no end either after a title abbreviation
 /// ("Dr. Smith"), or when the text after the whitespace goes on in lower case ("e.g. apples",
 /// "He paused… then", "“Stop!” he cried"). Every text timed before is still timed.
+#[cfg(test)]
 fn single_sentence(text: &str) -> bool {
+    sentence_cuts(text).is_empty()
+}
+/// Byte offsets where each sentence after the first starts in `text`, cut exactly where
+/// [`single_sentence`] finds a sentence end: after the terminator, its closing quotes and the
+/// whitespace that follows, at the next sentence's first character (an opening quote included).
+fn sentence_cuts(text: &str) -> Vec<usize> {
     let closing = closing_quotes(text);
     let chars: Vec<_> = text.char_indices().collect();
+    let mut cuts = vec![];
     let mut i = 0;
     while i < chars.len() {
         let (offset, c) = chars[i];
@@ -1712,10 +1723,33 @@ fn single_sentence(text: &str) -> bool {
         match chars.get(next) {
             None => break,
             Some((_, first)) if first.is_lowercase() => i = next,
-            Some(_) => return false,
+            Some(_) => {
+                let start = (i..chars.len())
+                    .find(|&k| !chars[k].1.is_whitespace())
+                    .map_or(text.len(), |k| chars[k].0);
+                cuts.push(start);
+                i = next;
+            }
         }
     }
-    true
+    cuts
+}
+/// One interval per sentence of a passage take: text ranges `[0,c1)`, `[c1,c2)`, …, `[ck,len)`,
+/// and frame boundaries shared out by each sentence's character count over the take's `frames`.
+/// An estimate, not an alignment: the timing that carries it says so.
+fn passage_intervals(text: &str, cuts: &[usize], frames: u64) -> Vec<Value> {
+    let total = text.chars().count().max(1) as u128;
+    let frame_at =
+        |byte: usize| (u128::from(frames) * text[..byte].chars().count() as u128 / total) as u64;
+    let starts = std::iter::once(0).chain(cuts.iter().copied());
+    let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
+    starts
+        .zip(ends)
+        .map(|(start, end)| {
+            let end_frame = if end == text.len() { frames } else { frame_at(end) };
+            json!({"text_range":{"start":start,"end":end},"start_frame":frame_at(start),"end_frame":end_frame})
+        })
+        .collect()
 }
 /// Byte offsets of the closing quotation marks of `text`, paired as the independent Cast
 /// adapter pairs them (without importing its implementation): a mark closes the innermost
@@ -1768,8 +1802,10 @@ fn timing(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
     let r = typed(store, &p["render_request"], "render_request")?;
     let (take, pcm, rate) = validated_take(store, &p["take"], &p["render_request"])?;
     let text = s(&r, "engine_text")?;
-    if !single_sentence(text) {
-        return Err(err("unsupported_timing","Only explicit single-sentence utterance boundary timing is available; no forced alignment"));
+    let cuts = sentence_cuts(text);
+    if !cuts.is_empty() {
+        // A passage of several sentences: estimated sentence bounds, labelled as an estimate.
+        return Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"sentence-share-estimate","confidence":0.0,"granularity":"sentence","intervals":passage_intervals(text,&cuts,pcm.len() as u64)})))?]);
     }
     Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"utterance-boundary","confidence":0.0,"granularity":"sentence","intervals":[{"text_range":{"start":0,"end":text.len()},"start_frame":0,"end_frame":pcm.len()}]})))?])
 }
@@ -2208,7 +2244,47 @@ mod audio_quality_tests {
 
 #[cfg(test)]
 mod sentence_tests {
-    use super::{closing_quotes, single_sentence};
+    use super::{
+        closing_quotes, passage_intervals, sentence_cuts, single_sentence, title_abbreviation,
+        CLOSERS, OPENERS, TERMINATORS,
+    };
+    use serde_json::json;
+
+    /// `single_sentence` as 1.1.5 shipped it, before sentence_cuts.
+    fn single_sentence_1_1_5(text: &str) -> bool {
+        let closing = closing_quotes(text);
+        let chars: Vec<_> = text.char_indices().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let (offset, c) = chars[i];
+            i += 1;
+            if !TERMINATORS.contains(&c) || (c == '.' && title_abbreviation(&text[..offset])) {
+                continue;
+            }
+            while i < chars.len()
+                && (TERMINATORS.contains(&chars[i].1) || closing.contains(&chars[i].0))
+            {
+                i += 1;
+            }
+            if i < chars.len() && !chars[i].1.is_whitespace() {
+                continue;
+            }
+            let mut next = i;
+            while next < chars.len()
+                && (chars[next].1.is_whitespace()
+                    || CLOSERS.contains(&chars[next].1)
+                    || OPENERS.contains(&chars[next].1))
+            {
+                next += 1;
+            }
+            match chars.get(next) {
+                None => break,
+                Some((_, first)) if first.is_lowercase() => i = next,
+                Some(_) => return false,
+            }
+        }
+        true
+    }
 
     /// Whether the independent Cast adapter's rules split `text`, as one block, into exactly
     /// one sentence: its cut rule (book mode), copied here so the two can be compared.
@@ -2329,6 +2405,79 @@ mod sentence_tests {
         }
         // Both kinds of text occur, so the check above is not vacuous.
         assert!(kept > 10_000 && gained > 10_000, "{kept} {gained}");
+    }
+
+    #[test]
+    fn sentence_cuts_agree_with_single_sentence_on_every_case() {
+        let pieces = [
+            "a", "Bc", "dé", "É", "7", "3.14", "Mr", "mme", "St", "etc", "www", "x@y", " ", "  ",
+            ".", "!", "?", "…", "...", "\"", "'", "«", "»", "“", "”", "‘", "’", "(", ")", "—",
+            "l'a", "\u{a0}",
+        ];
+        let mut seed = 0x51f1_5e3a_77c1_9d03u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut one, mut more) = (0, 0);
+        for _ in 0..200_000 {
+            let text: String = (0..1 + next() % 9)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let cuts = sentence_cuts(&text);
+            assert_eq!(cuts.is_empty(), single_sentence_1_1_5(&text), "{text:?}");
+            assert_eq!(
+                single_sentence(&text),
+                single_sentence_1_1_5(&text),
+                "{text:?}"
+            );
+            assert!(
+                cuts.windows(2).all(|w| w[0] < w[1])
+                    && cuts
+                        .iter()
+                        .all(|c| text.is_char_boundary(*c) && *c > 0 && *c < text.len()),
+                "{text:?} {cuts:?}"
+            );
+            if cuts.is_empty() {
+                one += 1
+            } else {
+                more += 1
+            }
+        }
+        assert!(one > 10_000 && more > 2_000, "{one} {more}");
+    }
+
+    #[test]
+    fn a_passage_is_timed_one_interval_per_sentence_by_character_share() {
+        let text = "Wait for what? See what? Thing?";
+        let cuts = sentence_cuts(text);
+        assert_eq!(cuts, [15, 25]);
+        assert_eq!(
+            passage_intervals(text, &cuts, 31_000),
+            [
+                json!({"text_range":{"start":0,"end":15},"start_frame":0,"end_frame":15000}),
+                json!({"text_range":{"start":15,"end":25},"start_frame":15000,"end_frame":25000}),
+                json!({"text_range":{"start":25,"end":31},"start_frame":25000,"end_frame":31000}),
+            ]
+        );
+    }
+
+    #[test]
+    fn passage_timing_cuts_where_cast_cuts() {
+        let text = "“Dr. Smith came. He sat.” ";
+        let cuts = sentence_cuts(text);
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(&text[..cuts[0]], "“Dr. Smith came. ");
+        let intervals = passage_intervals(text, &cuts, 26_000);
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals[1]["text_range"],
+            json!({"start":cuts[0],"end":text.len()})
+        );
+        assert_eq!(intervals[1]["end_frame"], 26_000);
+        assert!(sentence_cuts("“Stop!” he cried.").is_empty());
     }
 
     /// Cast makes the utterances Voice times. Whatever it keeps as one sentence, Voice times,

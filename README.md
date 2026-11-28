@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.1.5 (MIT; third-party model/runtime notices below). Implements the five v1
+Independent Rust Voice processor, version 1.3.0 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -40,12 +40,12 @@ existing unequal bytes or symlink objects are rejected.
 | `voice.suggest` | `{cast_candidates,voice_library}` | Stable compatible-voice rotation by candidate ID; first library voice reserved for narrator. With version-2 inputs (genders), the narrator and characters get voices of their gender. |
 | `voice.prepare` | `{script,utterance_id}` | Verify frozen text/range/voice/assets; produce RenderRequest and intended RealizedTextMap. |
 | `voice.synthesize` | `{render_request}` | Verify current pinned profile and exact preparation; store the passage once as WAV audio named by a fresh TakeManifest. |
-| `voice.timing` | `{take,render_request}` | Exact utterance bounds for a single sentence; typed unsupported for multiple sentences. A terminator ends a sentence only where whitespace and then more text that does not go on in lower case follow it, so web addresses, domains, e-mail addresses, decimals, glued ellipses and recognized EN/FR title abbreviations stay within one sentence. |
+| `voice.timing` | `{take,render_request}` | Exact utterance bounds for a single sentence; for a passage of several sentences, one estimated interval per sentence (`method:"sentence-share-estimate"`, `confidence:0`), frames shared by each sentence's characters. A terminator ends a sentence only where whitespace and then more text that does not go on in lower case follow it, so web addresses, domains, e-mail addresses, decimals, glued ellipses and recognized EN/FR title abbreviations stay within one sentence. |
 | `voice.export` | `{script,takes,timings,format:"wav"}` | Exactly ordered explicit takes, frozen script pauses, timing digest validation, WAV and manifest. |
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.1.5"` (or `"1.1.2"`, `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.3.0"` (or `"1.1.2"`, `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -351,7 +351,15 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
-The 1.1.5 runtime explicitly accepts and advertises `adapter_version:1.1.5`, `1.1.2`,
+1.3.0 (2026-11-29) follows 1.1.5 for the Conductor's passages (one speaker's consecutive
+sentences in a paragraph, one take): a Supertonic take keeps 40 ms before its first and after
+its last sample above 1 % of its own peak (Supertonic padded each take with about 0.2 s before
+and up to 0.4 s after; 28 % of one measured Amber passage), and `voice.timing` times a take of
+several sentences one sentence at a time, cut where Cast cuts, as an estimate. A one-sentence
+take is timed as before. Every pin below runs as 1.3.0, with both: no compatibility is kept with
+earlier books. The 1.2.0 label belongs to another line (`fix/main-verify-memory-1.2.0`).
+
+The 1.3.0 runtime explicitly accepts and advertises `adapter_version:1.3.0`, `1.1.2`,
 `1.1.1`, `1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines.
 1.1.1 fixes 1.1.0 without changing any of its outputs: it times single sentences 1.1.0
 refused (web addresses, domains, e-mail addresses, glued ellipses) and checks references

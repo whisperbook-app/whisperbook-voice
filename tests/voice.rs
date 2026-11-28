@@ -495,17 +495,24 @@ fn timing_and_frozen_export_reject_stale_audio() {
     );
 }
 #[test]
-fn multi_sentence_timing_is_not_fabricated() {
-    let mut f = Fixture::new("diagnostic", "One. Two.", "en", "tone");
+fn a_passage_take_is_timed_and_exported() {
+    let mut f = Fixture::new("diagnostic", "One. Two. Three.", "en", "tone");
     let render = f.prepared();
     let (take, _) = f.synth(&render);
-    assert_eq!(
-        f.run("voice.timing", json!({"take":take,"render_request":render}))
-            .0
-            .unwrap_err()
-            .code,
-        "unsupported_timing"
+    let (ok, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+    ok.unwrap();
+    let timing = output(&events, "timing");
+    let t = f.get(&timing);
+    // Estimated from the share of characters, and labelled so: never a measured alignment.
+    assert_eq!(t["method"], "sentence-share-estimate");
+    assert_eq!(t["confidence"], 0.0);
+    assert_eq!(t["granularity"], "sentence");
+    assert_eq!(t["intervals"].as_array().unwrap().len(), 3);
+    let (ok, _) = f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[take],"timings":[timing],"format":"wav"}),
     );
+    ok.unwrap();
 }
 #[test]
 fn suggestion_uses_only_frozen_library() {
@@ -1196,22 +1203,13 @@ fn abbreviation_and_decimal_utterances_have_exact_coarse_timing() {
         "Première phrase ! Deuxième phrase.",
         "Wait... Then continue.",
     ] {
-        let mut f = Fixture::new("diagnostic", text, "en", "tone");
-        let render = f.prepared();
-        let (take, _) = f.synth(&render);
-        assert_eq!(
-            f.run("voice.timing", json!({"take":take,"render_request":render}))
-                .0
-                .unwrap_err()
-                .code,
-            "unsupported_timing",
-            "{text}"
-        );
+        assert_eq!(timing_outcome(text, "en"), "passage", "{text}");
     }
 }
 
-/// The code voice.timing answers for `text` in `language`, or "timed" when it times it as
-/// one sentence covering the whole take.
+/// The code voice.timing answers for `text` in `language`: "timed" when it times it as one
+/// sentence covering the whole take, "passage" when it estimates one interval per sentence
+/// that together tile the text and the take.
 fn timing_outcome(text: &str, language: &str) -> String {
     let mut f = Fixture::new("diagnostic", text, language, "tone");
     let render = f.prepared();
@@ -1222,7 +1220,23 @@ fn timing_outcome(text: &str, language: &str) -> String {
     }
     let timing = f.get(&output(&events, "timing"));
     assert_eq!(timing["granularity"], "sentence", "{text:?}");
-    assert_eq!(timing["intervals"].as_array().unwrap().len(), 1, "{text:?}");
+    let intervals = timing["intervals"].as_array().unwrap();
+    if intervals.len() > 1 {
+        assert_eq!(timing["method"], "sentence-share-estimate", "{text:?}");
+        assert_eq!(timing["confidence"], 0.0, "{text:?}");
+        assert_eq!(intervals[0]["text_range"]["start"], 0, "{text:?}");
+        for pair in intervals.windows(2) {
+            assert_eq!(
+                pair[0]["text_range"]["end"], pair[1]["text_range"]["start"],
+                "{text:?}"
+            );
+            assert_eq!(pair[0]["end_frame"], pair[1]["start_frame"], "{text:?}");
+        }
+        let last = intervals.last().unwrap();
+        assert_eq!(last["text_range"]["end"], text.len(), "{text:?}");
+        assert_eq!(last["end_frame"], f.get(&take)["sample_frames"], "{text:?}");
+        return "passage".into();
+    }
     assert_eq!(
         timing["intervals"][0]["text_range"]["end"],
         text.len(),
@@ -1300,11 +1314,7 @@ fn a_sentence_ends_only_where_whitespace_and_a_new_sentence_follow() {
         ("fr", "Tu viens ? Oui."),
         ("fr", "Il part. \u{2014} Et toi ?"),
     ] {
-        assert_eq!(
-            timing_outcome(text, language),
-            "unsupported_timing",
-            "{text:?}"
-        );
+        assert_eq!(timing_outcome(text, language), "passage", "{text:?}");
     }
 }
 
