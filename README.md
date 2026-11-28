@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Rust Voice processor (version 1.2.0) that implements the five Whisperbook v1 Voice operations through a library, a CLI and a C ABI.
+Rust Voice processor (version 1.3.0) that implements the five Whisperbook v1 Voice operations through a library, a CLI and a C ABI.
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
 | `voice.suggest` | `{cast_candidates,voice_library}` | Stable voice rotation; first library voice reserved for narrator |
 | `voice.prepare` | `{script,utterance_id}` | RenderRequest and intended RealizedTextMap |
 | `voice.synthesize` | `{render_request}` | Committed PCM chunks, TakeManifest with WAV |
-| `voice.timing` | `{take,render_request}` | Utterance bounds (single sentence only) |
+| `voice.timing` | `{take,render_request}` | Utterance bounds; for a passage of several sentences, estimated per-sentence bounds (`sentence-share-estimate`, confidence 0) |
 | `voice.export` | `{script,takes,timings,format:"wav"}` | Ordered WAV and manifest |
 
 | Engine profile | `engine_id` | Runtime |

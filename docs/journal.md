@@ -2,6 +2,24 @@
 
 Dated notes and history for whisperbook-voice; newest sections at the end.
 
+## 2026-11-29: passages (1.3.0)
+
+The Conductor now plans one speaker's consecutive sentences in a paragraph as one utterance
+(Conductor 1.5.0, `conductor.passages.v1`), because Supertonic says each take with falling energy
+and a sentence said alone sounds cut off (owner, 2026-11-28). Voice follows:
+
+- A Supertonic take keeps 40 ms before its first and after its last sample above 1 % of its own
+  peak. Supertonic pads each take with about 0.2 s before the speech and up to 0.4 s after it; in
+  one measured Amber passage the padding was 28 % of the time (49.1 s as before, 35.4 s trimmed).
+- `voice.timing` times a take of several sentences with one interval per sentence, cut where
+  Cast cuts (`sentence_cuts`, the rule of `single_sentence`), frames shared by each sentence's
+  characters: `method` `sentence-share-estimate`, `confidence` 0. A one-sentence take is timed as
+  before. Nothing reads the intervals today; they keep the timing contract unchanged.
+- No compatibility is kept: every pin this release accepts gets both (the app is not public).
+
+Base: `fix/main-verify-memory-1.2.0` (unmerged) rebased on `main`; `release/1.1`'s 1.1.2–1.1.5 are
+not on this line.
+
 ## 2026-11-27: former README
 
 ### whisperbook-voice
