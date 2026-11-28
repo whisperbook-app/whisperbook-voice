@@ -526,7 +526,7 @@ pub(super) fn synthesize(
                 ));
             }
             let samples = std::slice::from_raw_parts(a.samples, a.n as usize);
-            pcm16(samples)
+            pcm16(samples).map(|pcm| trim_silence(&pcm, a.sample_rate as u32).to_vec())
         })();
         if !audio.is_null() {
             (engine.destroy_audio)(audio);
@@ -535,9 +535,66 @@ pub(super) fn synthesize(
     }
 }
 
+/// Silence kept before the first and after the last sound of a take.
+pub(crate) const TRIM_MARGIN_MS: u32 = 40;
+/// A sample is sound when it is louder than this share of the take's own peak.
+pub(crate) const TRIM_THRESHOLD: f64 = 0.01;
+
+/// Supertonic pads each take with about 0.2 s before the speech and up to 0.4 s after it, 28 %
+/// of the time of one measured passage. The take keeps [`TRIM_MARGIN_MS`] around its sound; an
+/// empty or silent take is returned whole, for the speech guard to judge.
+pub(crate) fn trim_silence(pcm: &[i16], rate: u32) -> &[i16] {
+    let peak = pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
+    let loud = |s: &i16| f64::from(i32::from(*s).abs()) > TRIM_THRESHOLD * f64::from(peak);
+    let (Some(first), Some(last)) = (pcm.iter().position(loud), pcm.iter().rposition(loud)) else {
+        return pcm;
+    };
+    let margin = (u64::from(rate) * u64::from(TRIM_MARGIN_MS) / 1000) as usize;
+    &pcm[first.saturating_sub(margin)..(last + 1 + margin).min(pcm.len())]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    const RATE: u32 = 44100;
+    const MARGIN: usize = 1764; // 40 ms at 44.1 kHz
+    /// `seconds` of silence, then of a square tone at `amplitude`, and so on.
+    fn take(parts: &[(f64, i16)]) -> Vec<i16> {
+        let mut pcm = vec![];
+        for (seconds, amplitude) in parts {
+            let n = (seconds * f64::from(RATE)).round() as usize;
+            pcm.extend((0..n).map(|i| if i % 2 == 0 { *amplitude } else { -amplitude }));
+        }
+        pcm
+    }
+    #[test]
+    fn silence_around_speech_is_cut_to_40_ms() {
+        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
+        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 2 * MARGIN);
+    }
+    #[test]
+    fn a_soft_ending_above_one_percent_of_the_peak_is_kept() {
+        let pcm = take(&[(1.0, 10000), (0.2, 150), (0.4, 0)]);
+        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 8820 + MARGIN);
+    }
+    #[test]
+    fn a_quiet_take_is_trimmed_by_its_own_peak() {
+        let pcm = take(&[(0.3, 0), (1.0, 100), (0.4, 0)]);
+        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 2 * MARGIN);
+    }
+    #[test]
+    fn a_silent_or_empty_take_is_returned_unchanged() {
+        assert!(trim_silence(&[], RATE).is_empty());
+        assert_eq!(trim_silence(&[0; 1000], RATE).len(), 1000);
+    }
+    #[test]
+    fn margins_never_reach_past_the_take() {
+        let mut pcm = vec![0; 100];
+        pcm.extend(take(&[(0.5, 10000)]));
+        let trimmed = trim_silence(&pcm, RATE);
+        assert_eq!(trimmed.len(), pcm.len());
+        assert_eq!(trimmed.as_ptr(), pcm.as_ptr());
+    }
     #[test]
     fn float_audio_rejects_nonfinite_before_cast_and_saturates_safely() {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
