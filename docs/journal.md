@@ -2,6 +2,13 @@
 
 Dated notes and history for whisperbook-voice; newest sections at the end.
 
+## 2026-11-29: superseded — build `feature/passages-1.1.5` instead
+
+This branch put the passage work on `main`'s line, which has no voices by gender; the Android app
+ships the 1.1.5 line (`feature/gendered-voices-rebased`), so the same work is released there as
+1.3.0 (`feature/passages-1.1.5`). This build reports `1.3.0-superseded`, so it never answers a
+1.3.0 pin: deployed by mistake, it fails loudly instead of losing the gendered voices.
+
 ## 2026-11-29: passages (1.3.0)
 
 The Conductor now plans one speaker's consecutive sentences in a paragraph as one utterance

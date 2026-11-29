@@ -1700,3 +1700,12 @@ fn a_reading_book_that_fails_a_check_is_refused_as_when_decoded_whole() {
         pair("invalid_request", "text must be a string")
     );
 }
+
+/// This line (on `main`) has no voices by gender; the app ships `feature/passages-1.1.5`, also
+/// released as 1.3.0. This build must never answer a 1.3.0 pin, so a host that deploys it by
+/// mistake fails loudly instead of losing the gendered voices.
+#[test]
+fn this_superseded_build_never_answers_a_1_3_0_pin() {
+    assert_ne!(whisperbook_voice::VERSION, "1.3.0");
+    assert!(whisperbook_voice::VERSION.ends_with("-superseded"));
+}
