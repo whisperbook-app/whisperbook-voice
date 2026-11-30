@@ -32,8 +32,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `91c9036`). 1.3.0 trims Supertonic's silence and times a passage of several sentences, and
 /// every pin listed here runs as 1.3.0: the app is not public and keeps no compatibility with
 /// earlier books (owner, 2026-11-28). 1.3.0 follows 1.1.5; the 1.2.0 label belongs to another
-/// line (`fix/main-verify-memory-1.2.0`, on `main`).
-pub const PRIOR_VERSIONS: [&str; 3] = ["1.1.0", "1.1.1", "1.1.2"];
+/// line (`fix/main-verify-memory-1.2.0`, on `main`). 1.4.0 keeps a sentence's pause after a
+/// Supertonic take whose text ends a sentence; a book pinned 1.3.0 runs as 1.4.0 too, so its
+/// next takes carry the pause.
+pub const PRIOR_VERSIONS: [&str; 4] = ["1.1.0", "1.1.1", "1.1.2", "1.3.0"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -1734,13 +1736,21 @@ fn sentence_cuts(text: &str) -> Vec<usize> {
     }
     cuts
 }
+/// Whether a take's text ends a sentence: past closing quotes, brackets and spaces, its last
+/// character is a terminator. A piece cut before its speech tag ("Very well," she said) does
+/// not, nor does one cut at a colon.
+pub(crate) fn ends_sentence(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || CLOSERS.contains(&c))
+        .ends_with(TERMINATORS)
+}
 /// One interval per sentence of a passage take: text ranges `[0,c1)`, `[c1,c2)`, …, `[ck,len)`,
-/// and frame boundaries shared out by each sentence's character count over the take's `frames`.
+/// and frame boundaries shared out by each sentence's character count over the take's speech,
+/// its first `speech` frames; the last sentence also holds the pause after it, up to `frames`.
 /// An estimate, not an alignment: the timing that carries it says so.
-fn passage_intervals(text: &str, cuts: &[usize], frames: u64) -> Vec<Value> {
+fn passage_intervals(text: &str, cuts: &[usize], speech: u64, frames: u64) -> Vec<Value> {
     let total = text.chars().count().max(1) as u128;
     let frame_at =
-        |byte: usize| (u128::from(frames) * text[..byte].chars().count() as u128 / total) as u64;
+        |byte: usize| (u128::from(speech) * text[..byte].chars().count() as u128 / total) as u64;
     let starts = std::iter::once(0).chain(cuts.iter().copied());
     let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
     starts
@@ -1805,7 +1815,7 @@ fn timing(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
     let cuts = sentence_cuts(text);
     if !cuts.is_empty() {
         // A passage of several sentences: estimated sentence bounds, labelled as an estimate.
-        return Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"sentence-share-estimate","confidence":0.0,"granularity":"sentence","intervals":passage_intervals(text,&cuts,pcm.len() as u64)})))?]);
+        return Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"sentence-share-estimate","confidence":0.0,"granularity":"sentence","intervals":passage_intervals(text,&cuts,supertonic::speech_end(&pcm,rate) as u64,pcm.len() as u64)})))?]);
     }
     Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"utterance-boundary","confidence":0.0,"granularity":"sentence","intervals":[{"text_range":{"start":0,"end":text.len()},"start_frame":0,"end_frame":pcm.len()}]})))?])
 }
@@ -2245,8 +2255,8 @@ mod audio_quality_tests {
 #[cfg(test)]
 mod sentence_tests {
     use super::{
-        closing_quotes, passage_intervals, sentence_cuts, single_sentence, title_abbreviation,
-        CLOSERS, OPENERS, TERMINATORS,
+        closing_quotes, ends_sentence, passage_intervals, sentence_cuts, single_sentence,
+        title_abbreviation, CLOSERS, OPENERS, TERMINATORS,
     };
     use serde_json::json;
 
@@ -2455,7 +2465,7 @@ mod sentence_tests {
         let cuts = sentence_cuts(text);
         assert_eq!(cuts, [15, 25]);
         assert_eq!(
-            passage_intervals(text, &cuts, 31_000),
+            passage_intervals(text, &cuts, 31_000, 31_000),
             [
                 json!({"text_range":{"start":0,"end":15},"start_frame":0,"end_frame":15000}),
                 json!({"text_range":{"start":15,"end":25},"start_frame":15000,"end_frame":25000}),
@@ -2465,12 +2475,50 @@ mod sentence_tests {
     }
 
     #[test]
+    fn a_passage_is_shared_over_its_speech_and_its_last_sentence_keeps_the_pause() {
+        let text = "Wait for what? See what? Thing?";
+        let cuts = sentence_cuts(text);
+        assert_eq!(
+            passage_intervals(text, &cuts, 31_000, 40_000),
+            [
+                json!({"text_range":{"start":0,"end":15},"start_frame":0,"end_frame":15000}),
+                json!({"text_range":{"start":15,"end":25},"start_frame":15000,"end_frame":25000}),
+                json!({"text_range":{"start":25,"end":31},"start_frame":25000,"end_frame":40000}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_take_ends_a_sentence_after_its_terminator_and_closing_quotes() {
+        for text in [
+            "It was okay.",
+            "\"I'll have to report this...\"",
+            "Visions of sugar plums, etc.",
+            "\"Why?\" ",
+            "Stop!»",
+            "No…",
+            "“Then send him around.”",
+        ] {
+            assert!(ends_sentence(text), "{text:?}");
+        }
+        for text in [
+            "\"Very well,\"",
+            "\"Good night\"",
+            "and I shook my head slowly",
+            "she said:",
+            "",
+        ] {
+            assert!(!ends_sentence(text), "{text:?}");
+        }
+    }
+
+    #[test]
     fn passage_timing_cuts_where_cast_cuts() {
         let text = "“Dr. Smith came. He sat.” ";
         let cuts = sentence_cuts(text);
         assert_eq!(cuts.len(), 1);
         assert_eq!(&text[..cuts[0]], "“Dr. Smith came. ");
-        let intervals = passage_intervals(text, &cuts, 26_000);
+        let intervals = passage_intervals(text, &cuts, 26_000, 26_000);
         assert_eq!(intervals.len(), 2);
         assert_eq!(
             intervals[1]["text_range"],

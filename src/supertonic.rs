@@ -464,6 +464,11 @@ pub(super) fn synthesize(
         ));
     }
     let text = s(render, "engine_text")?;
+    let tail_ms = if ends_sentence(text) {
+        SENTENCE_END_PAUSE_MS
+    } else {
+        TRIM_MARGIN_MS
+    };
     if text.len() > 4096 {
         return Err(err("limit_exceeded", "Supertonic utterance limited to 4096 UTF-8 bytes; host should split longer reading blocks"));
     }
@@ -526,7 +531,7 @@ pub(super) fn synthesize(
                 ));
             }
             let samples = std::slice::from_raw_parts(a.samples, a.n as usize);
-            pcm16(samples).map(|pcm| trim_silence(&pcm, a.sample_rate as u32).to_vec())
+            pcm16(samples).map(|pcm| fit_silence(&pcm, a.sample_rate as u32, tail_ms))
         })();
         if !audio.is_null() {
             (engine.destroy_audio)(audio);
@@ -544,13 +549,51 @@ pub(crate) const TRIM_THRESHOLD: f64 = 0.01;
 /// of the time of one measured passage. The take keeps [`TRIM_MARGIN_MS`] around its sound; an
 /// empty or silent take is returned whole, for the speech guard to judge.
 pub(crate) fn trim_silence(pcm: &[i16], rate: u32) -> &[i16] {
-    let peak = pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
-    let loud = |s: &i16| f64::from(i32::from(*s).abs()) > TRIM_THRESHOLD * f64::from(peak);
-    let (Some(first), Some(last)) = (pcm.iter().position(loud), pcm.iter().rposition(loud)) else {
+    let Some((first, last)) = sound_bounds(pcm) else {
         return pcm;
     };
-    let margin = (u64::from(rate) * u64::from(TRIM_MARGIN_MS) / 1000) as usize;
+    let margin = frames_in(rate, TRIM_MARGIN_MS);
     &pcm[first.saturating_sub(margin)..(last + 1 + margin).min(pcm.len())]
+}
+
+/// Silence after the last sound of a take whose text ends a sentence: about the pause
+/// Supertonic makes at a period inside a take (median 290 ms between two short sentences,
+/// 400 to 480 ms in the owner's Amber passages), so that a sentence ending where one take
+/// gives way to the next is heard like one inside a take. The next take's own 40 ms lead
+/// comes before its speech.
+pub(crate) const SENTENCE_END_PAUSE_MS: u32 = 400;
+
+/// The take cut to [`TRIM_MARGIN_MS`] before its first sound and `tail_ms` after its last:
+/// Supertonic's own trailing silence is kept up to `tail_ms` and digital silence makes up the
+/// rest. An empty or silent take is returned whole, for the speech guard to judge.
+pub(crate) fn fit_silence(pcm: &[i16], rate: u32, tail_ms: u32) -> Vec<i16> {
+    let Some((first, last)) = sound_bounds(pcm) else {
+        return pcm.to_vec();
+    };
+    let start = first.saturating_sub(frames_in(rate, TRIM_MARGIN_MS));
+    let end = last + 1 + frames_in(rate, tail_ms);
+    let mut fitted = pcm[start..end.min(pcm.len())].to_vec();
+    fitted.resize(end - start, 0);
+    fitted
+}
+
+/// The frame where a take's speech ends: [`TRIM_MARGIN_MS`] after its last sound, or the
+/// take's end. What follows is the pause before the next take.
+pub(crate) fn speech_end(pcm: &[i16], rate: u32) -> usize {
+    sound_bounds(pcm).map_or(pcm.len(), |(_, last)| {
+        (last + 1 + frames_in(rate, TRIM_MARGIN_MS)).min(pcm.len())
+    })
+}
+
+/// The first and last samples louder than [`TRIM_THRESHOLD`] of the take's own peak.
+fn sound_bounds(pcm: &[i16]) -> Option<(usize, usize)> {
+    let peak = pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
+    let loud = |s: &i16| f64::from(i32::from(*s).abs()) > TRIM_THRESHOLD * f64::from(peak);
+    Some((pcm.iter().position(loud)?, pcm.iter().rposition(loud)?))
+}
+
+fn frames_in(rate: u32, ms: u32) -> usize {
+    (u64::from(rate) * u64::from(ms) / 1000) as usize
 }
 
 #[cfg(test)]
@@ -581,6 +624,40 @@ mod tests {
     fn a_quiet_take_is_trimmed_by_its_own_peak() {
         let pcm = take(&[(0.3, 0), (1.0, 100), (0.4, 0)]);
         assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 2 * MARGIN);
+    }
+    const PAUSE: usize = 17640; // 400 ms at 44.1 kHz
+    #[test]
+    fn a_take_that_ends_a_sentence_keeps_a_sentence_pause_after_its_speech() {
+        // Supertonic's own tail is kept up to the pause and silence makes up the rest; a
+        // longer tail is cut to it.
+        for tail in [0.1, 0.6] {
+            let pcm = take(&[(0.3, 0), (1.0, 10000), (tail, 0)]);
+            let fitted = fit_silence(&pcm, RATE, SENTENCE_END_PAUSE_MS);
+            assert_eq!(fitted.len(), MARGIN + 44100 + PAUSE, "tail {tail}");
+            assert!(fitted[MARGIN + 44100..].iter().all(|s| *s == 0));
+        }
+    }
+    #[test]
+    fn a_take_cut_mid_sentence_keeps_40_ms_after_its_speech() {
+        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
+        assert_eq!(
+            fit_silence(&pcm, RATE, TRIM_MARGIN_MS),
+            trim_silence(&pcm, RATE)
+        );
+    }
+    #[test]
+    fn a_silent_take_is_not_padded() {
+        assert_eq!(
+            fit_silence(&[0; 1000], RATE, SENTENCE_END_PAUSE_MS).len(),
+            1000
+        );
+        assert!(fit_silence(&[], RATE, SENTENCE_END_PAUSE_MS).is_empty());
+    }
+    #[test]
+    fn speech_ends_40_ms_after_the_last_sound() {
+        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
+        assert_eq!(speech_end(&pcm, RATE), 13230 + 44100 + MARGIN);
+        assert_eq!(speech_end(&[0; 1000], RATE), 1000);
     }
     #[test]
     fn a_silent_or_empty_take_is_returned_unchanged() {

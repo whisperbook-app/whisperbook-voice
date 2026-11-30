@@ -1,6 +1,6 @@
 # whisperbook-voice
 
-Independent Rust Voice processor, version 1.3.0 (MIT; third-party model/runtime notices below). Implements the five v1
+Independent Rust Voice processor, version 1.4.0 (MIT; third-party model/runtime notices below). Implements the five v1
 Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
@@ -45,7 +45,7 @@ existing unequal bytes or symlink objects are rejected.
 
 Fields holding artifacts contain complete v1 ArtifactRefs, never paths. Each
 operation uses `operation_version:1`, `execution_profile.adapter_id:
-"whisperbook-voice"`, `adapter_version:"1.3.0"` (or `"1.1.2"`, `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
+"whisperbook-voice"`, `adapter_version:"1.4.0"` (or `"1.3.0"`, `"1.1.2"`, `"1.1.1"` or `"1.1.0"`, run identically). All transitive artifacts must be
 in `input_artifacts`; the ambient store is not a grant. `required_features` is
 empty unless explicitly requesting `diagnostic.audio` under `diagnostic-v1`.
 Use the same synthesis features in prepare, synthesize and export.
@@ -351,6 +351,16 @@ effective speech work; unaffected takes remain reusable in ordered exports.
 
 ## Existing book profiles
 
+1.4.0 (2026-11-30): a Supertonic take whose text ends a sentence (a terminator, then only
+closing quotes, brackets or spaces) keeps 400 ms after its last sample above 1 % of its peak,
+Supertonic's own trailing silence first and digital silence after it; any other take keeps
+40 ms, as in 1.3.0. With 40 ms at both ends, a sentence that ended where one take gave way to
+the next had about 80 ms of pause, as after a comma, while Supertonic pauses 200 to 480 ms at a
+period inside a take (owner: "no stop at dots"). `voice.timing` shares a passage's frames over
+its speech (up to 40 ms after its last sound) and gives the pause to its last sentence. Every
+pin below, 1.3.0 included, runs as 1.4.0, so a book pinned 1.3.0 gets the pause on its next
+takes.
+
 1.3.0 (2026-11-29) follows 1.1.5 for the Conductor's passages (one speaker's consecutive
 sentences in a paragraph, one take): a Supertonic take keeps 40 ms before its first and after
 its last sample above 1 % of its own peak (Supertonic padded each take with about 0.2 s before
@@ -359,7 +369,7 @@ several sentences one sentence at a time, cut where Cast cuts, as an estimate. A
 take is timed as before. Every pin below runs as 1.3.0, with both: no compatibility is kept with
 earlier books. The 1.2.0 label belongs to another line (`fix/main-verify-memory-1.2.0`).
 
-The 1.3.0 runtime explicitly accepts and advertises `adapter_version:1.3.0`, `1.1.2`,
+The 1.4.0 runtime explicitly accepts and advertises `adapter_version:1.4.0`, `1.3.0`, `1.1.2`,
 `1.1.1`, `1.1.0`, `1.0.0`, and legacy `0.1.0` execution profiles for their supported engines.
 1.1.1 fixes 1.1.0 without changing any of its outputs: it times single sentences 1.1.0
 refused (web addresses, domains, e-mail addresses, glued ellipses) and checks references

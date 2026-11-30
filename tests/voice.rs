@@ -1529,13 +1529,14 @@ fn actual_piper_reading_profile_roundtrip() {
 /// with the same settings. Only the completion provenance names the runtime.
 #[test]
 fn profiles_pinned_to_the_prior_release_run_unchanged() {
-    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2"]);
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2", "1.3.0"]);
     assert!(!PRIOR_VERSIONS.contains(&VERSION));
     let versions = [
         VERSION,
         PRIOR_VERSIONS[0],
         PRIOR_VERSIONS[1],
         PRIOR_VERSIONS[2],
+        PRIOR_VERSIONS[3],
     ];
     let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
     let prepared = versions.map(|version| {
@@ -1557,6 +1558,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     assert_eq!(prepared[0], prepared[1]);
     assert_eq!(prepared[0], prepared[2]);
     assert_eq!(prepared[0], prepared[3]);
+    assert_eq!(prepared[0], prepared[4]);
     assert_eq!(prepared[0].1, reading::PROFILE);
     let timed = versions.map(|version| {
         let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
