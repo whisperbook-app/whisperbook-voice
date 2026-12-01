@@ -3,11 +3,6 @@
 use super::*;
 
 pub const PROFILE: &str = "enfr-reading-v1";
-/// Adds dialogue-dash handling; v1 output stays byte-for-byte unchanged.
-pub const PROFILE_V2: &str = "enfr-reading-v2";
-/// Every accepted `text_normalization` value; the first is the default. `describe` and
-/// request validation both read this list.
-pub const POLICIES: [&str; 2] = [PROFILE, PROFILE_V2];
 pub struct Realization {
     pub text: String,
     pub segments: Vec<Value>,
@@ -398,40 +393,13 @@ impl Realization {
     }
 }
 pub fn normalize(text: &str, language: &str, base: usize, engine: &str) -> Result<Realization> {
-    normalize_policy(text, language, base, engine, PROFILE)
-}
-fn dash_space(c: char) -> bool {
-    matches!(c, ' ' | '\u{a0}' | '\u{202f}')
-}
-/// Byte length of the whitespace run starting at `from`.
-fn space_run(text: &str, from: usize) -> usize {
-    text[from..]
-        .chars()
-        .take_while(|c| dash_space(*c))
-        .map(char::len_utf8)
-        .sum()
-}
-/// Realizes `text` under the named reading policy (`PROFILE` or `PROFILE_V2`).
-pub fn normalize_policy(
-    text: &str,
-    language: &str,
-    base: usize,
-    engine: &str,
-    policy: &str,
-) -> Result<Realization> {
-    let dashes = policy == PROFILE_V2;
     base.checked_add(text.len()).ok_or_else(|| {
         err(
             "invalid_range",
             "Reading range exceeds addressable UTF-8 bounds",
         )
     })?;
-    let french = match language
-        .split('-')
-        .next()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    let french = match language.split('-').next() {
         Some("fr") => true,
         Some("en") => false,
         _ => {
@@ -449,33 +417,6 @@ pub fn normalize_policy(
     let mut pos = 0;
     while pos < text.len() {
         let c = text[pos..].chars().next().unwrap();
-        if dashes {
-            // Leading turn dash: "— " or "– " at the very start of the text.
-            let after = pos + c.len_utf8();
-            if pos == 0 && matches!(c, '—' | '–') && space_run(text, after) > 0 {
-                let end = after + space_run(text, after);
-                result.append(text, pos, end, base, Some(""), engine)?;
-                pos = end;
-                continue;
-            }
-            // Mid-sentence spaced em dash becomes ", " (a plain space after
-            // existing punctuation, so no doubled punctuation is produced).
-            if pos > 0 && dash_space(c) {
-                let run = space_run(text, pos);
-                if text[pos + run..].starts_with('—') {
-                    let tail = pos + run + '—'.len_utf8();
-                    let trailing = space_run(text, tail);
-                    if trailing > 0 {
-                        let end = tail + trailing;
-                        let punctuated = result.text.ends_with([',', ';', ':', '.', '!', '?']);
-                        let spoken = if punctuated { " " } else { ", " };
-                        result.append(text, pos, end, base, Some(spoken), engine)?;
-                        pos = end;
-                        continue;
-                    }
-                }
-            }
-        }
         let next_digit = text[pos + c.len_utf8()..].starts_with(|c: char| c.is_ascii_digit());
         if c.is_ascii_digit() || (matches!(c, '-' | '+' | '−' | '.' | ',') && next_digit) {
             let end = numeric_end(text, pos);
@@ -692,30 +633,5 @@ mod tests {
             &r.text[es..ee],
             "douze mille quatre cents virgule cinq zéro pour cent"
         );
-    }
-    #[test]
-    fn turn_dashes_are_v2_only_and_v1_is_unchanged() {
-        let src = "— Attends. Je viens — dit-il — tout de suite.";
-        for lang in ["fr-FR", "en"] {
-            let v1 = normalize(src, lang, 0, "piper-vits").unwrap();
-            assert_eq!(v1.text, src);
-            let v2 = normalize_policy(src, lang, 0, "piper-vits", PROFILE_V2).unwrap();
-            assert_eq!(v2.text, "Attends. Je viens, dit-il, tout de suite.");
-            let mut end = 0;
-            for segment in &v2.segments {
-                assert_eq!(segment["reading_range"]["start"], end);
-                end = segment["reading_range"]["end"].as_u64().unwrap();
-            }
-            assert_eq!(end as usize, src.len());
-        }
-        let v2 = |t: &str| {
-            normalize_policy(t, "en", 0, "piper-vits", PROFILE_V2)
-                .unwrap()
-                .text
-        };
-        assert_eq!(v2("\u{2013} Wait."), "Wait.");
-        assert_eq!(v2("Yes. \u{2014} No."), "Yes. No.");
-        assert_eq!(v2("pages 12 \u{2013} 15"), "pages 12 \u{2013} 15");
-        assert_eq!(v2("a\u{2014}b — end \u{2014}"), "a\u{2014}b, end \u{2014}");
     }
 }

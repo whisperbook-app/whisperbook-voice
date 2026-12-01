@@ -684,7 +684,7 @@ pub(super) fn synthesize(
     let options = options(profile)?;
     let config = config(store)?;
     let voice = voice(s(render, "preset_id")?)?;
-    if !language_listed(engine_languages("piper-vits"), s(render, "language")?) {
+    if s(render, "language")? != "fr" {
         return Err(err(
             "unsupported_language",
             "Piper profile supports exact fr language tag",
