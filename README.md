@@ -5,6 +5,26 @@ Voice operations through a library, CLI and C ABI. It has no sibling runtime or
 host-database dependency. Portable artifact and event shapes follow the
 Whisperbook contracts v1 agreement.
 
+**About.** This is a personal, experimental project, built with substantial help
+from AI coding agents (Claude Code and Codex); commits made with Claude Code carry
+`Co-Authored-By` trailers. Where the docs mention "the owner", they mean the
+maintainer.
+
+**Licences.** The code in this repository is MIT. The speech it can produce is
+not all permissive:
+
+| Component | Licence |
+| --- | --- |
+| French Piper path: eSpeak-ng, inside the sherpa-onnx 1.13.8 runtime | GPL-3.0-or-later |
+| French Piper voice Tom | AGPL-3.0 |
+| French Piper voice Siwis | CC-BY-4.0 (attribution required) |
+| Supertonic 3 weights | OpenRAIL-M (use-restricted) |
+| sherpa-onnx C API headers vendored in `native/` | Apache-2.0 |
+
+No model weights or runtime binaries are committed. Notices are in
+[models/](models) and [native/](native); see [French Piper voices](#french-piper-voices)
+and [models/README.md](models/README.md).
+
 ```sh
 cargo build --locked
 cargo test --locked
