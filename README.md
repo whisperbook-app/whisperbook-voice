@@ -2,6 +2,8 @@
 
 Rust Voice processor (version 1.1.0) that implements the five Whisperbook v1 Voice operations through a library, a CLI and a C ABI.
 
+**About.** This is a personal, experimental project, built with substantial help from AI coding agents (Claude Code and Codex); commits made with Claude Code carry `Co-Authored-By` trailers. Where the docs mention "the owner", they mean the maintainer. The current release line, 1.4.0, is on the [`release/1.1`](https://github.com/whisperbook-app/whisperbook-voice/tree/release/1.1) branch; `main` carries features that line does not have yet.
+
 ```mermaid
 flowchart LR
     host["Host app"] -->|"one JSON invocation (stdin)"| cli["CLI execute / C ABI wb_voice_call"]
@@ -54,6 +56,18 @@ Models and runtimes are provisioned explicitly by the host; synthesis never down
 - [models/piper-fr-siwis-tom-v1.json](models/piper-fr-siwis-tom-v1.json) and [native/piper-sources.json](native/piper-sources.json): Piper pins and notices
 - [include/whisperbook_voice.h](include/whisperbook_voice.h): C ABI
 
-MIT licensed (see [LICENSE](LICENSE)); model and runtime notices are in `models/` and `native/`.
+## Licences
+
+The code in this repository is MIT ([LICENSE](LICENSE)). The speech it can produce is not all permissive:
+
+| Component | Licence |
+| --- | --- |
+| French Piper path: eSpeak-ng, inside the sherpa-onnx 1.13.8 runtime | GPL-3.0-or-later |
+| French Piper voice Tom | AGPL-3.0 |
+| French Piper voice Siwis | CC-BY-4.0 (attribution required) |
+| Supertonic 3 weights | OpenRAIL-M (use-restricted) |
+| sherpa-onnx C API headers vendored in `native/` | Apache-2.0 |
+
+No model weights or runtime binaries are committed. Notices are in [models/](models) and [native/](native).
 
 History and detailed notes: [docs/journal.md](docs/journal.md)
