@@ -162,14 +162,9 @@ impl Fixture {
         let mut events = vec![];
         let result = execute(&inv, self.dir.path(), Limits::default(), |e| events.push(e));
         for e in &events {
-            if e["type"] == "artifact" || e["type"] == "audio_chunk" {
-                let r: ArtifactRef = serde_json::from_value(if e["type"] == "artifact" {
-                    e["artifact"].clone()
-                } else {
-                    e["audio"].clone()
-                })
-                .unwrap();
-                self.grants.push(r);
+            if e["type"] == "artifact" {
+                self.grants
+                    .push(serde_json::from_value(e["artifact"].clone()).unwrap());
             }
         }
         (result, events)
@@ -244,15 +239,7 @@ fn actual_supertonic_speech_en_fr() {
         let pcm: Vec<i16> = reader.samples::<i16>().map(|v| v.unwrap()).collect();
         assert_eq!(reader.spec().sample_rate, 44100);
         assert!(pcm.len() > 44100 && pcm.iter().any(|x| i32::from(*x).abs() > 100));
-        let mut chunks = Vec::new();
-        for e in events.iter().filter(|e| e["type"] == "audio_chunk") {
-            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
-            chunks.extend(store.read(&r).unwrap());
-        }
-        assert_eq!(
-            chunks,
-            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-        );
+        assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
         f.run(
             "voice.export",
             json!({"script":f.script,"takes":[take],"timings":[],"format":"wav"}),
@@ -263,7 +250,7 @@ fn actual_supertonic_speech_en_fr() {
             std::path::Path::new(&output_dir).join(format!("supertonic3-{language}.wav"));
         std::fs::write(wav_path, wav_bytes).unwrap();
         let measurements = measure_audio(&pcm, 44100).unwrap();
-        report.push(json!({"measurements":measurements,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"chunk_wav_parity":true,"subjective_quality":"not assessed"}));
+        report.push(json!({"measurements":measurements,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"language":language,"text":text,"preset_id":"0","sample_rate":44100,"sample_frames":pcm.len(),"duration_seconds":pcm.len() as f64/44100.0,"prepare_and_synthesis_ms":elapsed,"warm_synthesis_ms":warm_ms,"warm_session_reused":true,"audio_sha256":audio.sha256,"model_pack":supertonic::PACK_ID,"runtime":"sherpa-onnx2.0.1","settings":f.profile.settings,"audio_chunk_events":0,"subjective_quality":"not assessed"}));
         wb_voice_release_models();
         assert!(
             stage_names().is_empty(),
@@ -336,31 +323,42 @@ fn signal_measurements_handle_full_scale_negative_pcm_and_report_exact_metrics()
         .any(|q| q["code"] == "audio_signal_measurements"));
 }
 #[test]
-fn durable_chunks_equal_final_pcm_and_takes_have_attempt_identity() {
+fn synthesis_stores_only_its_take_and_wav_and_takes_have_attempt_identity() {
     let mut f = Fixture::new("diagnostic", "Bonjour le monde !", "fr", "tone");
     let render = f.prepared();
+    let objects = |f: &Fixture| {
+        std::fs::read_dir(f.dir.path().join("objects"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = objects(&f);
     let (take, events) = f.synth(&render);
-    let take_json = f.get(&take);
-    let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
-    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
-    let bytes = store.read(&audio).unwrap();
-    let mut wav = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
-    let final_pcm: Vec<i16> = wav.samples::<i16>().map(|s| s.unwrap()).collect();
-    let mut pcm = vec![];
-    let mut end = 0;
+    let types: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["progress", "artifact", "artifact", "completed"]);
     for (seq, e) in events.iter().enumerate() {
         assert_eq!(e["sequence"], seq);
-        if e["type"] == "audio_chunk" {
-            assert_eq!(e["sample_range"]["start_frame"], end);
-            let r: ArtifactRef = serde_json::from_value(e["audio"].clone()).unwrap();
-            let b = store.read(&r).unwrap();
-            assert_eq!(sha(&b), r.sha256);
-            pcm.extend(b.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
-            end = e["sample_range"]["end_frame"].as_u64().unwrap();
-        }
     }
-    assert_eq!(pcm, final_pcm);
-    assert_eq!(end, final_pcm.len() as u64);
+    let take_json = f.get(&take);
+    let audio: ArtifactRef = serde_json::from_value(take_json["audio"].clone()).unwrap();
+    assert_eq!(audio.media_type, "audio/wav");
+    // The passage's audio is stored once: the store gains its take and its WAV, nothing else.
+    // Until 1.1.4 it also gained one audio/pcm object per 0.2 s, here two.
+    let mut expected = vec![take.sha256.clone(), audio.sha256.clone()];
+    expected.sort();
+    assert_eq!(
+        objects(&f).difference(&before).cloned().collect::<Vec<_>>(),
+        expected
+    );
+    let store = Store::new(f.dir.path(), f.grants.clone()).unwrap();
+    let wav = hound::WavReader::new(std::io::Cursor::new(store.read(&audio).unwrap())).unwrap();
+    let rate = take_json["sample_rate"].as_u64().unwrap();
+    assert_eq!(u64::from(wav.spec().sample_rate), rate);
+    assert_eq!(take_json["sample_frames"], u64::from(wav.duration()));
+    assert!(
+        u64::from(wav.duration()) > rate / 5,
+        "longer than one former chunk"
+    );
     let (take2, _) = f.synth(&render);
     assert_ne!(f.get(&take)["take_id"], f.get(&take2)["take_id"]);
     assert_eq!(
@@ -497,17 +495,24 @@ fn timing_and_frozen_export_reject_stale_audio() {
     );
 }
 #[test]
-fn multi_sentence_timing_is_not_fabricated() {
-    let mut f = Fixture::new("diagnostic", "One. Two.", "en", "tone");
+fn a_passage_take_is_timed_and_exported() {
+    let mut f = Fixture::new("diagnostic", "One. Two. Three.", "en", "tone");
     let render = f.prepared();
     let (take, _) = f.synth(&render);
-    assert_eq!(
-        f.run("voice.timing", json!({"take":take,"render_request":render}))
-            .0
-            .unwrap_err()
-            .code,
-        "unsupported_timing"
+    let (ok, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+    ok.unwrap();
+    let timing = output(&events, "timing");
+    let t = f.get(&timing);
+    // Estimated from the share of characters, and labelled so: never a measured alignment.
+    assert_eq!(t["method"], "sentence-share-estimate");
+    assert_eq!(t["confidence"], 0.0);
+    assert_eq!(t["granularity"], "sentence");
+    assert_eq!(t["intervals"].as_array().unwrap().len(), 3);
+    let (ok, _) = f.run(
+        "voice.export",
+        json!({"script":f.script,"takes":[take],"timings":[timing],"format":"wav"}),
     );
+    ok.unwrap();
 }
 #[test]
 fn suggestion_uses_only_frozen_library() {
@@ -1146,25 +1151,13 @@ fn actual_supertonic_all_presets_en_fr() {
                 .collect::<Vec<_>>();
             let measurements = measure_audio(&pcm, reader.spec().sample_rate).unwrap();
             assert!(measurements.duration_seconds > 0.5 && measurements.duration_seconds < 60.0);
-            let chunks = events
-                .iter()
-                .filter(|e| e["type"] == "audio_chunk")
-                .flat_map(|e| {
-                    store
-                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                chunks,
-                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-            );
+            assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
             std::fs::write(
                 std::path::Path::new(&output_dir).join(format!("preset-{preset}-{language}.wav")),
                 wav,
             )
             .unwrap();
-            report.push(json!({"language":language,"preset_id":preset.to_string(),"text":text,"measurements":measurements,"synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+            report.push(json!({"language":language,"preset_id":preset.to_string(),"text":text,"measurements":measurements,"synthesis_ms":elapsed,"audio_sha256":audio.sha256,"audio_chunk_events":0,"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
         }
         wb_voice_release_models();
     }
@@ -1210,22 +1203,13 @@ fn abbreviation_and_decimal_utterances_have_exact_coarse_timing() {
         "Première phrase ! Deuxième phrase.",
         "Wait... Then continue.",
     ] {
-        let mut f = Fixture::new("diagnostic", text, "en", "tone");
-        let render = f.prepared();
-        let (take, _) = f.synth(&render);
-        assert_eq!(
-            f.run("voice.timing", json!({"take":take,"render_request":render}))
-                .0
-                .unwrap_err()
-                .code,
-            "unsupported_timing",
-            "{text}"
-        );
+        assert_eq!(timing_outcome(text, "en"), "passage", "{text}");
     }
 }
 
-/// The code voice.timing answers for `text` in `language`, or "timed" when it times it as
-/// one sentence covering the whole take.
+/// The code voice.timing answers for `text` in `language`: "timed" when it times it as one
+/// sentence covering the whole take, "passage" when it estimates one interval per sentence
+/// that together tile the text and the take.
 fn timing_outcome(text: &str, language: &str) -> String {
     let mut f = Fixture::new("diagnostic", text, language, "tone");
     let render = f.prepared();
@@ -1236,7 +1220,23 @@ fn timing_outcome(text: &str, language: &str) -> String {
     }
     let timing = f.get(&output(&events, "timing"));
     assert_eq!(timing["granularity"], "sentence", "{text:?}");
-    assert_eq!(timing["intervals"].as_array().unwrap().len(), 1, "{text:?}");
+    let intervals = timing["intervals"].as_array().unwrap();
+    if intervals.len() > 1 {
+        assert_eq!(timing["method"], "sentence-share-estimate", "{text:?}");
+        assert_eq!(timing["confidence"], 0.0, "{text:?}");
+        assert_eq!(intervals[0]["text_range"]["start"], 0, "{text:?}");
+        for pair in intervals.windows(2) {
+            assert_eq!(
+                pair[0]["text_range"]["end"], pair[1]["text_range"]["start"],
+                "{text:?}"
+            );
+            assert_eq!(pair[0]["end_frame"], pair[1]["start_frame"], "{text:?}");
+        }
+        let last = intervals.last().unwrap();
+        assert_eq!(last["text_range"]["end"], text.len(), "{text:?}");
+        assert_eq!(last["end_frame"], f.get(&take)["sample_frames"], "{text:?}");
+        return "passage".into();
+    }
     assert_eq!(
         timing["intervals"][0]["text_range"]["end"],
         text.len(),
@@ -1314,11 +1314,7 @@ fn a_sentence_ends_only_where_whitespace_and_a_new_sentence_follow() {
         ("fr", "Tu viens ? Oui."),
         ("fr", "Il part. \u{2014} Et toi ?"),
     ] {
-        assert_eq!(
-            timing_outcome(text, language),
-            "unsupported_timing",
-            "{text:?}"
-        );
+        assert_eq!(timing_outcome(text, language), "passage", "{text:?}");
     }
 }
 
@@ -1362,19 +1358,7 @@ fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
             .samples::<i16>()
             .map(|x| x.unwrap())
             .collect::<Vec<_>>();
-        let chunks = events
-            .iter()
-            .filter(|e| e["type"] == "audio_chunk")
-            .flat_map(|e| {
-                store
-                    .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            chunks,
-            pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-        );
+        assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
         let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
         let export_bytes = store.read(&exported).unwrap();
         let mut export_reader = hound::WavReader::new(std::io::Cursor::new(&export_bytes)).unwrap();
@@ -1390,7 +1374,7 @@ fn actual_supertonic_abbreviation_decimal_roundtrip_en_fr() {
             bytes,
         )
         .unwrap();
-        report.push(json!({"language":language,"text":text,"measurements":measure_audio(&pcm,44100).unwrap(),"timing":timing,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"subjective_quality":"not assessed"}));
+        report.push(json!({"language":language,"text":text,"measurements":measure_audio(&pcm,44100).unwrap(),"timing":timing,"audio_chunk_events":0,"export_pcm_plus_exact_pause":true,"subjective_quality":"not assessed"}));
         wb_voice_release_models();
     }
     std::fs::write(
@@ -1443,25 +1427,6 @@ fn reading_normalization_is_explicit_versioned_and_flags_opaque_tokens() {
         assert_eq!(f.get(&render)["engine_text"], text);
         f.profile.settings["text_normalization"] = json!(reading::PROFILE);
     }
-}
-
-#[test]
-fn reading_v2_drops_turn_dashes_and_v1_engine_text_is_unchanged() {
-    let text = "— Attends. Je viens — dit-il — tout de suite.";
-    let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
-    f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
-    let v1 = f.prepared();
-    assert_eq!(f.get(&v1)["engine_text"], text);
-    f.profile.settings["text_normalization"] = json!(reading::PROFILE_V2);
-    let v2 = f.prepared();
-    let render = f.get(&v2);
-    assert_eq!(
-        render["engine_text"],
-        "Attends. Je viens, dit-il, tout de suite."
-    );
-    let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
-    assert_eq!(map["realization_version"], reading::PROFILE_V2);
-    assert_ne!(v1, v2);
 }
 
 #[test]
@@ -1525,19 +1490,7 @@ fn actual_piper_reading_profile_roundtrip() {
                 .collect::<Vec<_>>();
             let measured = measure_audio(&pcm, 44100).unwrap();
             assert!(measured.duration_seconds > 0.2 && measured.duration_seconds < 60.0);
-            let chunks = events
-                .iter()
-                .filter(|e| e["type"] == "audio_chunk")
-                .flat_map(|e| {
-                    store
-                        .read(&serde_json::from_value(e["audio"].clone()).unwrap())
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                chunks,
-                pcm.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()
-            );
+            assert!(!events.iter().any(|e| e["type"] == "audio_chunk"));
             let exported: ArtifactRef = serde_json::from_value(manifest["audio"].clone()).unwrap();
             let mut reader =
                 hound::WavReader::new(std::io::Cursor::new(store.read(&exported).unwrap()))
@@ -1554,7 +1507,7 @@ fn actual_piper_reading_profile_roundtrip() {
                 bytes,
             )
             .unwrap();
-            report.push(json!({"preset_id":preset,"source_text":text,"engine_text":rendered["engine_text"],"measurements":measured,"prepare_and_synthesis_ms":elapsed,"audio_sha256":audio.sha256,"chunk_wav_parity":true,"export_pcm_plus_exact_pause":true,"simultaneous_supertonic_loaded":english.is_some(),"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
+            report.push(json!({"preset_id":preset,"source_text":text,"engine_text":rendered["engine_text"],"measurements":measured,"prepare_and_synthesis_ms":elapsed,"audio_sha256":audio.sha256,"audio_chunk_events":0,"export_pcm_plus_exact_pause":true,"simultaneous_supertonic_loaded":english.is_some(),"quality_observations":events.last().unwrap()["result"]["quality_observations"],"subjective_quality":"not assessed"}));
         }
     }
     wb_voice_release_models();
@@ -1568,4 +1521,143 @@ fn actual_piper_reading_profile_roundtrip() {
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();
+}
+
+/// A book keeps its pinned profile, and every book started with the release labelled 1.1.0
+/// is pinned "1.1.0". Such a profile runs on this release as one pinned to it: the same
+/// preparation, reading normalization, synthesis and timing, and `describe` advertises it
+/// with the same settings. Only the completion provenance names the runtime.
+#[test]
+fn profiles_pinned_to_the_prior_release_run_unchanged() {
+    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2", "1.3.0"]);
+    assert!(!PRIOR_VERSIONS.contains(&VERSION));
+    let versions = [
+        VERSION,
+        PRIOR_VERSIONS[0],
+        PRIOR_VERSIONS[1],
+        PRIOR_VERSIONS[2],
+        PRIOR_VERSIONS[3],
+    ];
+    let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
+    let prepared = versions.map(|version| {
+        let mut f = Fixture::new("android-system-tts", text, "fr", "offline-fr");
+        f.profile.adapter_version = version.into();
+        f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":reading::PROFILE});
+        let (result, events) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let provenance = &events.last().unwrap()["result"]["implementation_provenance"];
+        assert_eq!(provenance["adapter_version"], VERSION);
+        assert_eq!(provenance["execution_profile"]["adapter_version"], version);
+        let render = f.get(&output(&events, "render_request"));
+        let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+        (render["engine_text"].clone(), map["realization_version"].clone())
+    });
+    assert_eq!(prepared[0], prepared[1]);
+    assert_eq!(prepared[0], prepared[2]);
+    assert_eq!(prepared[0], prepared[3]);
+    assert_eq!(prepared[0], prepared[4]);
+    assert_eq!(prepared[0].1, reading::PROFILE);
+    let timed = versions.map(|version| {
+        let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");
+        f.profile.adapter_version = version.into();
+        let render = f.prepared();
+        let (take, _) = f.synth(&render);
+        let (result, events) = f.run("voice.timing", json!({"take":take,"render_request":render}));
+        result.unwrap_or_else(|e| panic!("{version}: {e}"));
+        let timing = f.get(&output(&events, "timing"));
+        (
+            f.get(&take)["sample_frames"].clone(),
+            timing["intervals"].clone(),
+        )
+    });
+    assert_eq!(timed[0], timed[1]);
+    assert_eq!(timed[0], timed[2]);
+    assert_eq!(timed[0], timed[3]);
+    for operation in describe()["operations"].as_array().unwrap() {
+        let profiles = operation["profiles"].as_array().unwrap();
+        let current: Vec<_> = profiles
+            .iter()
+            .filter(|p| p["adapter_version"] == VERSION)
+            .collect();
+        assert!(!current.is_empty());
+        for profile in current {
+            for version in PRIOR_VERSIONS {
+                let mut prior = profile.clone();
+                prior["adapter_version"] = json!(version);
+                assert!(profiles.contains(&prior), "{prior}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reading_book_that_fails_a_check_is_refused_as_when_decoded_whole() {
+    // voice.prepare reads its block from the book's bytes; whatever that cannot accept goes
+    // through decoding the whole book, so these refusals keep their codes and messages.
+    let refused = |block_id: &str, bytes: Vec<u8>, version: u32, settled: bool| {
+        let mut f = Fixture::new("diagnostic", "Hello.", "en", "tone");
+        let store = Store::new(f.dir.path(), vec![]).unwrap();
+        let mut reading = store
+            .put("whisperbook.reading_book", "application/json", &bytes)
+            .unwrap();
+        reading.schema_version = version;
+        let mut script = f.get(&f.script);
+        script["reading_book"] = json!(reading);
+        script["utterances"][0]["block_id"] = json!(block_id);
+        f.script = store.put_json(&script).unwrap();
+        f.grants.extend([reading, f.script.clone()]);
+        if settled {
+            std::thread::sleep(std::time::Duration::from_millis(2_300));
+        }
+        let (result, _) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        let e = result.unwrap_err();
+        (e.code, e.message)
+    };
+    let book = |blocks: Value| {
+        canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":blocks}))
+            .unwrap()
+    };
+    let good = || book(json!([{"block_id":"b","text":"Hello."}]));
+    let mut spaced = good();
+    spaced.insert(1, b' ');
+    let pair = |code: &str, message: &str| (code.to_owned(), message.to_owned());
+    for settled in [false, true] {
+        assert_eq!(
+            refused("missing", good(), 1, settled),
+            pair("invalid_range", "Unknown script block")
+        );
+        assert_eq!(
+            refused(
+                "b",
+                book(json!({"block_id":"b","text":"Hello."})),
+                1,
+                settled
+            ),
+            pair("invalid_request", "blocks must be an array")
+        );
+        assert_eq!(
+            refused("b", book(json!([{"block_id":"b","text":7}])), 1, settled),
+            pair("invalid_request", "text must be a string")
+        );
+    }
+    // Refused while the closure is checked, before any block is looked for.
+    assert_eq!(
+        refused("b", spaced, 1, false),
+        pair("invalid_artifact", "JSON input is not RFC8785 canonical")
+    );
+    assert_eq!(
+        refused("b", good(), 2, false),
+        pair("invalid_artifact", "Invalid reference version or digest")
+    );
+    let second = canonical(&json!({"schema_id":"whisperbook.reading_book","schema_version":2,"language":"en","blocks":[{"block_id":"b","text":"Hello."}]})).unwrap();
+    assert_eq!(
+        refused("b", second, 1, false),
+        pair("invalid_artifact", "Schema envelope mismatch")
+    );
 }

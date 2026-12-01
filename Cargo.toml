@@ -1,6 +1,6 @@
 [package]
 name = "whisperbook-voice"
-version = "1.1.0"
+version = "1.4.0"
 edition = "2021"
 license = "MIT"
 description = "Independent artifact-scoped local speech processor"

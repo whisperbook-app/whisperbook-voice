@@ -1,7 +1,9 @@
 //! Artifact-scoped Voice v1 processor. JSON DTOs are intentionally independent of sibling runtimes.
+mod canonical_refs;
 pub mod piper;
 pub mod reading;
 pub mod supertonic;
+mod verified;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,72 +21,23 @@ use std::{
 
 pub const ADAPTER: &str = "whisperbook-voice";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The releases this one fixes. A profile pinned to either runs here exactly as one pinned to
+/// `VERSION`, and `describe` advertises each with the same settings. 1.1.1 changes no output
+/// of 1.1.0: it only times sentences 1.1.0 refused and checks references from their bytes.
+/// 1.1.2 changes no output of 1.1.1: it reads a reading book's blocks from its bytes. 1.1.3
+/// (`feature/gendered-voices`) changes no output for version-1 inputs: it also reads the
+/// version-2 genders. 1.1.4 (`fix/no-chunk-objects`) writes the same artifacts as 1.1.2, but
+/// synthesize no longer stores and announces each 0.2 s of a passage as its own audio/pcm
+/// object. 1.1.5 is both. Three different builds were labelled 1.1.1 (`cbfbb7f`, `2098948` and
+/// `91c9036`). 1.3.0 trims Supertonic's silence and times a passage of several sentences, and
+/// every pin listed here runs as 1.3.0: the app is not public and keeps no compatibility with
+/// earlier books (owner, 2026-11-28). 1.3.0 follows 1.1.5; the 1.2.0 label belongs to another
+/// line (`fix/main-verify-memory-1.2.0`, on `main`). 1.4.0 keeps a sentence's pause after a
+/// Supertonic take whose text ends a sentence; a book pinned 1.3.0 runs as 1.4.0 too, so its
+/// next takes carry the pause.
+pub const PRIOR_VERSIONS: [&str; 4] = ["1.1.0", "1.1.1", "1.1.2", "1.3.0"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
-/// Feature token: Script version 2 carries one language per utterance and that
-/// language, not the voice-library entry's, becomes the render language.
-pub const BLOCK_LANGUAGE: &str = "reading.block_language.v1";
-/// Capability token (never a required feature): every operation accepts a grant set that
-/// contains its dereferenced set, and checks nothing beyond it.
-pub const GRANTS_DEREFERENCED: &str = "grants.dereferenced.v1";
-const ENGINES: [&str; 6] = [
-    "diagnostic",
-    "system-say",
-    "external-native",
-    "android-system-tts",
-    "supertonic3",
-    "piper-vits",
-];
-/// The engine behind an advertised profile id: the one table `describe` and `engine` share.
-fn profile_engine(profile_id: &str) -> Option<&'static str> {
-    match profile_id {
-        "diagnostic-v1" => Some("diagnostic"),
-        "system-say-v1" => Some("system-say"),
-        "external-native-v1" => Some("external-native"),
-        "android-system-tts-v1" => Some("android-system-tts"),
-        supertonic::PROFILE => Some("supertonic3"),
-        piper::PROFILE => Some("piper-vits"),
-        _ => None,
-    }
-}
-/// Exact language tags each engine can speak. Every profile entry of `describe` lists the
-/// tags of its engine from this table, and the per-utterance language check reads it too.
-pub(crate) fn engine_languages(engine: &str) -> &'static [&'static str] {
-    match engine {
-        "piper-vits" => &["fr"],
-        "supertonic3" | "diagnostic" | "system-say" | "external-native" | "android-system-tts" => {
-            &["en", "fr"]
-        }
-        _ => &[],
-    }
-}
-/// Tags compare exactly and ASCII case-insensitively: no primary-subtag or region fallback.
-pub(crate) fn language_listed<S: AsRef<str>>(languages: &[S], tag: &str) -> bool {
-    languages
-        .iter()
-        .any(|listed| listed.as_ref().eq_ignore_ascii_case(tag))
-}
-/// Operation features an entry honours; `describe` lists them per entry and the request gate
-/// checks them. Only the current adapter version reads block languages; the diagnostic tone
-/// is a feature of the diagnostic profile alone.
-fn entry_features(operation: &str, profile_id: &str, adapter_version: &str) -> Vec<&'static str> {
-    let mut features = vec![];
-    if profile_id == "diagnostic-v1" {
-        features.push("diagnostic.audio");
-    }
-    if operation == "voice.prepare" && adapter_version == VERSION {
-        features.push(BLOCK_LANGUAGE);
-    }
-    features.push(GRANTS_DEREFERENCED);
-    features
-}
-fn advertised_languages() -> Vec<&'static str> {
-    let all: BTreeSet<_> = ENGINES
-        .iter()
-        .flat_map(|e| engine_languages(e).iter().copied())
-        .collect();
-    all.into_iter().collect()
-}
 /// Release the bounded warm neural engine when the host worker becomes idle.
 #[no_mangle]
 pub extern "C" fn wb_voice_release_models() {
@@ -199,16 +152,6 @@ fn publish_noclobber(tmp: tempfile::NamedTempFile, path: &Path) -> std::io::Resu
     }
 }
 
-/// Artifact versions this adapter reads (and advertises in `input_schema_versions`). Only
-/// artifacts it opens appear; version 2 exists for the block-language pair, the Script and the
-/// reading_book. Anything else it never dereferences, so no version of it is a concern here.
-fn accepted_versions(schema_id: &str) -> &'static [u64] {
-    match schema_id {
-        "whisperbook.script" | "whisperbook.reading_book" => &[1, 2],
-        _ => &[1],
-    }
-}
-
 /// Host-local store; no paths occur in portable requests. Input grants match full tuples.
 pub struct Store {
     root: PathBuf,
@@ -232,23 +175,17 @@ impl Store {
         self.read_verified(r)
     }
     fn object_path(&self, r: &ArtifactRef) -> Result<PathBuf> {
-        // Decided from the reference alone, before any byte is read.
-        if !accepted_versions(&r.schema_id).contains(&u64::from(r.schema_version)) {
-            return Err(err(
-                "unsupported_version",
-                format!(
-                    "Artifact {} version {} is not advertised",
-                    r.schema_id, r.schema_version
-                ),
-            ));
-        }
-        if r.sha256.len() != 64
+        if !known_version(&r.schema_id, r.schema_version)
+            || r.sha256.len() != 64
             || !r
                 .sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(err("invalid_artifact", "Invalid reference digest"));
+            return Err(err(
+                "invalid_artifact",
+                "Invalid reference version or digest",
+            ));
         }
         let path = self.root.join("objects").join(&r.sha256);
         if fs::symlink_metadata(&path)
@@ -261,6 +198,10 @@ impl Store {
         Ok(path)
     }
     fn verify(&self, r: &ArtifactRef) -> Result<()> {
+        self.verify_fingerprinted(r).map(|_| ())
+    }
+    /// `verify`, with what the file was before its length and digest were checked.
+    fn verify_fingerprinted(&self, r: &ArtifactRef) -> Result<Option<verified::Fingerprint>> {
         if !self.grants.contains(r) {
             return Err(err(
                 "undeclared_artifact",
@@ -268,19 +209,35 @@ impl Store {
             ));
         }
         let path = self.object_path(r)?;
+        let before = verified::file_fingerprint(&path);
         if fs::metadata(&path).map_err(io)?.len() != r.byte_length
             || file_digest(&path)? != r.sha256
         {
             return Err(err("artifact_integrity", "Length or digest mismatch"));
         }
-        Ok(())
+        Ok(before)
     }
     fn read_verified(&self, r: &ArtifactRef) -> Result<Vec<u8>> {
-        let b = fs::read(self.object_path(r)?).map_err(io)?;
+        self.read_checked(r).map(|(bytes, _)| bytes)
+    }
+    /// An artifact's bytes, and whether they were taken as verified: this process verified
+    /// this reference completely (`verify_tree`) from a file that was the same file before
+    /// and after this read. Otherwise the bytes are hashed, as they always were.
+    fn read_checked(&self, r: &ArtifactRef) -> Result<(Vec<u8>, bool)> {
+        let path = self.object_path(r)?;
+        let known = verified::known(&self.root, r);
+        let unchanged = |path: &Path| known.is_some() && verified::file_fingerprint(path) == known;
+        let before = unchanged(&path);
+        let b = fs::read(&path).map_err(io)?;
+        if before && b.len() as u64 == r.byte_length && unchanged(&path) {
+            return Ok((b, true));
+        }
+        #[cfg(test)]
+        verified::note(&path, "hashed");
         if b.len() as u64 != r.byte_length || sha(&b) != r.sha256 {
             return Err(err("artifact_integrity", "Length or digest mismatch"));
         }
-        Ok(b)
+        Ok((b, false))
     }
     pub fn read_json(&self, r: &ArtifactRef) -> Result<Value> {
         if r.media_type != "application/json" {
@@ -289,28 +246,134 @@ impl Store {
                 "JSON reference must declare application/json",
             ));
         }
-        let b = self.read(r)?;
-        let v: Value = serde_json::from_slice(&b).map_err(io)?;
-        let allowed = accepted_versions(&r.schema_id);
-        if v["schema_id"] != r.schema_id
-            || !v["schema_version"]
-                .as_u64()
-                .is_some_and(|n| allowed.contains(&n) && n == u64::from(r.schema_version))
-        {
-            return Err(err("artifact_integrity", "Schema envelope mismatch"));
-        }
-        if canonical(&v)? != b {
+        if !self.grants.contains(r) {
             return Err(err(
-                "invalid_artifact",
-                "JSON input is not RFC8785 canonical",
+                "undeclared_artifact",
+                "Artifact lacks explicit full-reference grant",
             ));
         }
-        Ok(v)
+        let (b, trusted) = self.read_checked(r)?;
+        if trusted {
+            // Its envelope and canonical form were checked when it was verified.
+            return serde_json::from_slice(&b).map_err(io);
+        }
+        #[cfg(test)]
+        verified::note(&self.root.join("objects").join(&r.sha256), "decoded");
+        decode_json(r, &b)
+    }
+    /// The text of block `block_id` of the reading book `reading` names, as a search of
+    /// the decoded book's blocks finds it. The texts of a book this process verified are
+    /// read once and kept (`verified::BlockTexts`) while its file is the same file;
+    /// otherwise, and for an id that is not a string, the book is decoded as before.
+    fn block_text(&self, reading: &Value, block_id: &Value) -> Result<String> {
+        let r = reference(reading)?;
+        if r.schema_id != "whisperbook.reading_book" {
+            return Err(err("invalid_artifact", "Expected reading_book"));
+        }
+        let unknown = || err("invalid_range", "Unknown script block");
+        let not_text = || err("invalid_request", "text must be a string");
+        if let Some(id) = block_id.as_str() {
+            if let Some(texts) = self.block_texts(&r)? {
+                return match texts.get(id) {
+                    Some(Some(text)) => Ok(text.to_owned()),
+                    Some(None) => Err(not_text()),
+                    None => Err(unknown()),
+                };
+            }
+        }
+        if let Some(block) = self.block_from_bytes(&r, block_id)? {
+            return s(&block, "text").map(str::to_owned);
+        }
+        let book = self.read_json(&r)?;
+        let block = a(&book, "blocks")?
+            .iter()
+            .find(|b| b["block_id"] == *block_id)
+            .ok_or_else(unknown)?;
+        s(block, "text").map(str::to_owned)
+    }
+    /// The block `block_id` names, found in the book's bytes after `read_json`'s checks,
+    /// without decoding the whole book. `None` where `read_json` and the search of the
+    /// decoded book must decide: no grant, bytes the canonical scan does not read, no match.
+    fn block_from_bytes(&self, r: &ArtifactRef, block_id: &Value) -> Result<Option<Value>> {
+        if r.media_type != "application/json" || !self.grants.contains(r) {
+            return Ok(None);
+        }
+        let (b, trusted) = self.read_checked(r)?;
+        if !trusted && !canonical_refs::scan(&b).is_some_and(|scan| scan.names(r)) {
+            return Ok(None);
+        }
+        Ok(find_block(&b, block_id))
+    }
+    /// A verified reading book's block texts, or `None` where the book must be decoded
+    /// with its checks: this process did not verify it, or its file is no longer the same.
+    fn block_texts(&self, r: &ArtifactRef) -> Result<Option<Arc<verified::BlockTexts>>> {
+        if r.media_type != "application/json" || !self.grants.contains(r) {
+            return Ok(None);
+        }
+        let path = self.object_path(r)?;
+        let Some(file) = verified::known(&self.root, r) else {
+            return Ok(None);
+        };
+        if verified::file_fingerprint(&path) != Some(file) {
+            return Ok(None);
+        }
+        // One reader at a time: a second one waits and finds the texts kept, instead of
+        // decoding the same book beside the first.
+        let _reading = verified::reading_turn();
+        if let Some(texts) = verified::reading(&self.root, r, file) {
+            return Ok(Some(texts));
+        }
+        let (b, trusted) = self.read_checked(r)?;
+        if !trusted {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        verified::note(&path, "indexed");
+        // Read one block at a time from the bytes: the decoded book would hold about ten
+        // times its bytes. Bytes that do not read so are decoded whole, with its errors.
+        let texts = match verified::BlockTexts::from_bytes(&b) {
+            Some(texts) => texts,
+            None => {
+                let book: Value = serde_json::from_slice(&b).map_err(io)?;
+                drop(b);
+                verified::BlockTexts::new(a(&book, "blocks")?)
+            }
+        };
+        let texts = Arc::new(texts);
+        verified::keep_reading(&self.root, r, file, &texts);
+        Ok(Some(texts))
+    }
+    /// The references a JSON artifact names, after the checks `read_json` makes (grant,
+    /// length, digest, schema envelope, canonical bytes), in the order `refs` meets them
+    /// in the decoded value. Canonical bytes are read where they lie: no `Value` of the
+    /// artifact is built, and its bytes are dropped before the caller checks the
+    /// references. Bytes the scan does not read (not canonical, or nested very deep) are
+    /// decoded as by `read_json`, with its errors.
+    fn json_refs(&self, r: &ArtifactRef) -> Result<Vec<ArtifactRef>> {
+        if r.media_type != "application/json" {
+            return Err(err(
+                "invalid_artifact",
+                "JSON reference must declare application/json",
+            ));
+        }
+        let b = self.read(r)?;
+        #[cfg(test)]
+        verified::note(&self.root.join("objects").join(&r.sha256), "walked");
+        let Some(scan) = canonical_refs::scan(&b) else {
+            return refs(&decode_json(r, &b)?);
+        };
+        if !scan.names(r) {
+            return Err(err("invalid_artifact", "Schema envelope mismatch"));
+        }
+        scan.refs
+            .into_iter()
+            .map(|dep| dep.map_err(|e| err("invalid_artifact", e.to_string())))
+            .collect()
     }
     pub fn put(&self, schema: &str, media: &str, b: &[u8]) -> Result<ArtifactRef> {
-        self.put_versioned(schema, 1, media, b)
+        self.put_version(schema, 1, media, b)
     }
-    fn put_versioned(
+    fn put_version(
         &self,
         schema: &str,
         version: u32,
@@ -352,79 +415,126 @@ impl Store {
             .map_err(io)?;
         Ok(r)
     }
+    /// Writes a JSON artifact under the version it states (1 when it states none).
     pub fn put_json(&self, v: &Value) -> Result<ArtifactRef> {
-        let version = v["schema_version"].as_u64().unwrap_or(1) as u32;
-        self.put_versioned(
+        let version = v["schema_version"].as_u64().map_or(Ok(1), |n| {
+            u32::try_from(n).map_err(|_| err("invalid_artifact", "schema_version out of range"))
+        })?;
+        self.put_version(
             s(v, "schema_id")?,
             version,
             "application/json",
             &canonical(v)?,
         )
     }
-}
-/// References nested in a granted artifact that this operation does not open are neither
-/// granted nor checked: only the dereferenced set of docs/payloads.md is.
-fn verify_script_set(store: &Store, script: &Value) -> Result<()> {
-    let script_value = typed(store, script, "script")?;
-    typed(store, &script_value["reading_book"], "reading_book")?;
-    let assignment = typed(store, &script_value["voice_assignment"], "voice_assignment")?;
-    typed(store, &assignment["voice_library"], "voice_library")?;
-    if let Some(pronunciations) = script_value.get("pronunciations") {
-        typed(store, pronunciations, "pronunciation_intents")?;
+    fn verify_tree(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<()> {
+        if seen.contains(r) || self.trust_verified(r, seen)? {
+            return Ok(());
+        }
+        seen.insert(r.clone());
+        let mut deps = vec![];
+        let before = if r.media_type == "application/json" {
+            // `json_refs` reads the artifact and checks its length and digest, so its
+            // file is not hashed a second time here.
+            if !self.grants.contains(r) {
+                return Err(err(
+                    "undeclared_artifact",
+                    "Artifact lacks explicit full-reference grant",
+                ));
+            }
+            let before = verified::file_fingerprint(&self.object_path(r)?);
+            // Only the references stay alive while they are checked, not the artifact.
+            deps = self.json_refs(r)?;
+            for dep in &deps {
+                self.verify_tree(dep, seen)?;
+            }
+            before
+        } else {
+            self.verify_fingerprinted(r)?
+        };
+        // Kept for this process's later invocations only if the file was the same file
+        // from before its first check to after its closure's last.
+        let path = self.root.join("objects").join(&r.sha256);
+        if let Some(file) = before.filter(|_| verified::file_fingerprint(&path) == before) {
+            verified::record(&self.root, r, file, deps);
+        }
+        Ok(())
     }
-    Ok(())
-}
-fn verify_dereferenced(store: &Store, req: &Request) -> Result<()> {
-    let p = &req.payload;
-    for asset in &req.execution_profile.model_assets {
-        store.verify(asset)?;
+    /// Takes an artifact as verified, with its whole closure, when this process verified
+    /// all of it from files that are still the same files. Every member must be granted to
+    /// this invocation, as on a full check, and each file's fingerprint is compared, with
+    /// one `stat` and without reading it. False means: verify it in full.
+    fn trust_verified(&self, r: &ArtifactRef, seen: &mut HashSet<ArtifactRef>) -> Result<bool> {
+        let Some(members) = verified::closure(&self.root, r) else {
+            return Ok(false);
+        };
+        if members.iter().any(|(m, _)| !self.grants.contains(m)) {
+            return Err(err(
+                "undeclared_artifact",
+                "Artifact lacks explicit full-reference grant",
+            ));
+        }
+        for (m, file) in &members {
+            if verified::file_fingerprint(&self.root.join("objects").join(&m.sha256)) != Some(*file)
+            {
+                verified::forget(&self.root, m);
+                return Ok(false);
+            }
+        }
+        seen.extend(members.into_iter().map(|(m, _)| m));
+        Ok(true)
     }
-    // A malformed payload is reported by the operation's own shape check, not here.
-    let field = |key: &str| p.get(key).filter(|v| !v.is_null());
-    match req.operation_id.as_str() {
-        "voice.suggest" => {
-            for key in ["cast_candidates", "voice_library"] {
-                if let Some(r) = field(key) {
-                    typed(store, r, key)?;
+}
+/// Artifact versions this release reads: version 2 of cast_candidates and voice_library
+/// (genders, whisperbook-contracts `cast.candidate_gender.v1`), version 1 of the rest.
+pub fn known_version(schema_id: &str, version: u32) -> bool {
+    version == 1
+        || (version == 2
+            && matches!(
+                schema_id,
+                "whisperbook.cast_candidates" | "whisperbook.voice_library"
+            ))
+}
+/// `bytes` of a verified JSON reference, decoded after its envelope and canonical form.
+fn decode_json(r: &ArtifactRef, bytes: &[u8]) -> Result<Value> {
+    let v: Value = serde_json::from_slice(bytes).map_err(io)?;
+    if v["schema_id"] != r.schema_id
+        || v["schema_version"] != r.schema_version
+        || !known_version(&r.schema_id, r.schema_version)
+    {
+        return Err(err("invalid_artifact", "Schema envelope mismatch"));
+    }
+    if canonical(&v)? != bytes {
+        return Err(err(
+            "invalid_artifact",
+            "JSON input is not RFC8785 canonical",
+        ));
+    }
+    Ok(v)
+}
+fn refs(v: &Value) -> Result<Vec<ArtifactRef>> {
+    let mut out = vec![];
+    match v {
+        Value::Object(m) => {
+            if m.contains_key("sha256") && m.contains_key("byte_length") {
+                out.push(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| err("invalid_artifact", e.to_string()))?,
+                );
+            } else {
+                for x in m.values() {
+                    out.extend(refs(x)?);
                 }
             }
         }
-        "voice.prepare" => {
-            if let Some(script) = field("script") {
-                verify_script_set(store, script)?;
-            }
-        }
-        "voice.synthesize" => {
-            if let Some(r) = field("render_request") {
-                let render = typed(store, r, "render_request")?;
-                verify_script_set(store, &render["script"])?;
-            }
-        }
-        "voice.timing" => {
-            if let Some(t) = field("take") {
-                let take = typed(store, t, "take")?;
-                store.verify(&reference(&take["audio"])?)?;
-            }
-            if let Some(r) = field("render_request") {
-                typed(store, r, "render_request")?;
-            }
-        }
-        "voice.export" => {
-            if let Some(script) = field("script") {
-                verify_script_set(store, script)?;
-            }
-            for t in p["takes"].as_array().into_iter().flatten() {
-                let take = typed(store, t, "take")?;
-                store.verify(&reference(&take["audio"])?)?;
-                typed(store, &take["render_request"], "render_request")?;
-            }
-            for t in p["timings"].as_array().into_iter().flatten() {
-                typed(store, t, "timing")?;
+        Value::Array(a) => {
+            for x in a {
+                out.extend(refs(x)?);
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(out)
 }
 fn s<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -451,6 +561,70 @@ fn artifact(id: &str, fields: Value) -> Value {
     v["schema_id"] = json!(format!("whisperbook.{id}"));
     v["schema_version"] = json!(1);
     v
+}
+/// Gives `each` the elements of the `blocks` array of a JSON object's bytes, decoded one at
+/// a time, until it returns `false`. `None` when the bytes do not decode as an object or it
+/// has no `blocks` array: the whole object is never held as a `Value`.
+fn blocks_of(bytes: &[u8], mut each: impl FnMut(Value) -> bool) -> Option<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Book<'f>(&'f mut dyn FnMut(Value) -> bool);
+    impl<'de> Visitor<'de> for Book<'_> {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a reading book")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+            let mut blocks = false;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "blocks" {
+                    map.next_value_seed(Blocks(&mut *self.0))?;
+                    blocks = true;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(blocks)
+        }
+    }
+    struct Blocks<'f>(&'f mut dyn FnMut(Value) -> bool);
+    impl<'de> DeserializeSeed<'de> for Blocks<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Blocks<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of blocks")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            while let Some(block) = seq.next_element::<Value>()? {
+                if !(self.0)(block) {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let blocks = (&mut d).deserialize_map(Book(&mut each)).ok()?;
+    d.end().ok()?;
+    blocks.then_some(())
+}
+/// The first element of a JSON object's `blocks` array whose `block_id` is `block_id`, as a
+/// search of the decoded object finds it. `None` when there is none or the bytes do not read.
+fn find_block(bytes: &[u8], block_id: &Value) -> Option<Value> {
+    let mut found = None;
+    blocks_of(bytes, |block| {
+        if block["block_id"] == *block_id {
+            found = Some(block);
+            return false;
+        }
+        true
+    })?;
+    found
 }
 fn typed(store: &Store, r: &Value, id: &str) -> Result<Value> {
     let r = reference(r)?;
@@ -487,45 +661,19 @@ impl Limits {
     }
 }
 
-/// Artifact schemas an operation dereferences besides its payload (see the contract's
-/// dereferenced set); advertised with their accepted versions as `input_schema_versions`.
-fn input_schemas(operation: &str) -> Vec<&'static str> {
-    const SCRIPT_SET: [&str; 5] = [
-        "script",
-        "reading_book",
-        "voice_assignment",
-        "voice_library",
-        "pronunciation_intents",
-    ];
-    match operation {
-        "voice.suggest" => vec!["cast_candidates", "voice_library"],
-        "voice.prepare" => SCRIPT_SET.to_vec(),
-        "voice.synthesize" => [&["render_request"][..], &SCRIPT_SET].concat(),
-        "voice.timing" => vec!["take", "render_request", "audio_bytes"],
-        _ => [
-            &["take", "timing", "render_request", "audio_bytes"][..],
-            &SCRIPT_SET,
-        ]
-        .concat(),
-    }
-}
 pub fn describe() -> Value {
     let profile = |id: &str| json!({"profile_id":id,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":[],"settings":{}});
-    let operations=[("voice.suggest",vec!["voice_assignment"]),("voice.prepare",vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["take","audio_bytes"]),("voice.timing",vec!["timing"]),("voice.export",vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,outputs)|{
-  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":accepted_versions(&format!("whisperbook.{name}"))});
+    let operations=[("voice.suggest",vec!["cast_candidates","voice_library"],vec!["voice_assignment"]),("voice.prepare",vec!["script","voice_library"],vec!["render_request","realized_text_map"]),("voice.synthesize",vec!["render_request"],vec!["take","audio_bytes"]),("voice.timing",vec!["take","render_request"],vec!["timing"]),("voice.export",vec!["script","take","timing"],vec!["export_manifest","audio_bytes"])].into_iter().map(|(id,inputs,outputs)|{
+  let schema=|name:&str|json!({"schema_id":format!("whisperbook.{name}"),"versions":if matches!(name,"cast_candidates"|"voice_library"){json!([1,2])}else{json!([1])}});
   let mut neural=profile(supertonic::PROFILE);neural["model_assets"]=json!(supertonic::assets());neural["settings"]=json!({"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE});
   let mut profiles=vec![neural,profile("diagnostic-v1")];if cfg!(target_os="macos"){profiles.push(profile("system-say-v1"));}profiles.push(profile("external-native-v1"));
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
   let prior=profiles.iter().flat_map(|p|[LEGACY_VERSION,TYPOGRAPHY_VERSION].map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p["settings"].as_object_mut().unwrap().remove("text_normalization");p})).collect::<Vec<_>>();profiles.extend(prior);
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
-  // Each accepted non-default reading policy is its own exact profile; the default entries above are unchanged.
-  let variants=profiles.iter().filter(|p|p["settings"].get("text_normalization").is_some()).flat_map(|p|reading::POLICIES.iter().skip(1).map(|policy|{let mut p=p.clone();p["settings"]["text_normalization"]=json!(policy);p}).collect::<Vec<_>>()).collect::<Vec<_>>();profiles.extend(variants);
-  // Capability-only claims of each entry: the languages its engine speaks and the features it honours.
-  for p in &mut profiles{let profile_id=p["profile_id"].as_str().unwrap().to_owned();let version=p["adapter_version"].as_str().unwrap().to_owned();p["languages"]=json!(profile_engine(&profile_id).map(engine_languages).unwrap_or(&[]));p["features"]=json!(entry_features(id,&profile_id,&version));}
-  let features=if id=="voice.prepare"{json!(["diagnostic.audio",BLOCK_LANGUAGE,GRANTS_DEREFERENCED])}else{json!(["diagnostic.audio",GRANTS_DEREFERENCED])};
-  json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":input_schemas(id).into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":features,"languages":advertised_languages(),"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
+  let fixed=profiles.iter().filter(|p|p["adapter_version"]==VERSION).flat_map(|p|PRIOR_VERSIONS.map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p})).collect::<Vec<_>>();profiles.extend(fixed);
+  json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
-    json!({"wire_version":"1.2.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.0.0","adapter_id":ADAPTER,"adapter_version":VERSION,"operations":operations,"diagnostic":false})
 }
 
 /// Normalizes typography for the selected engine, preserving auditable UTF-8 byte maps.
@@ -638,24 +786,31 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .to_owned();
     Ok((rate, speed, binding, variant))
 }
-fn reading_enabled(p: &ExecutionProfile) -> Result<Option<&'static str>> {
+/// Whether a profile is pinned to this release or to the one it fixes.
+fn current(adapter_version: &str) -> bool {
+    adapter_version == VERSION || PRIOR_VERSIONS.contains(&adapter_version)
+}
+fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
     match p.settings.get("text_normalization") {
-        None => Ok(None),
-        Some(value) if p.adapter_version == VERSION && p.profile_id != "diagnostic-v1" && reading::POLICIES.iter().any(|policy| value == policy) => Ok(reading::POLICIES.iter().copied().find(|policy| value == policy)),
-        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0, a speech profile and the explicit enfr-reading-v1 or enfr-reading-v2 policy")),
+        None => Ok(false),
+        Some(value) if current(&p.adapter_version) && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0 or later, a speech profile and the explicit enfr-reading-v1 policy")),
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
-    let engine = profile_engine(p.profile_id.as_str())
-        .ok_or_else(|| err("unsupported_profile", "Unknown execution profile"))?;
-    match engine {
-        "system-say" if !cfg!(target_os = "macos") => {
-            Err(err("unsupported_profile", "system-say requires macOS"))
+    match p.profile_id.as_str() {
+        "diagnostic-v1" => Ok("diagnostic"),
+        "system-say-v1" => {
+            if !cfg!(target_os = "macos") {
+                return Err(err("unsupported_profile", "system-say requires macOS"));
+            }
+            Ok("system-say")
         }
-        "piper-vits" if p.adapter_version != VERSION => {
-            Err(err("unsupported_profile", "Unknown execution profile"))
-        }
-        _ => Ok(engine),
+        "external-native-v1" => Ok("external-native"),
+        supertonic::PROFILE => Ok("supertonic3"),
+        piper::PROFILE if current(&p.adapter_version) => Ok("piper-vits"),
+        "android-system-tts-v1" => Ok("android-system-tts"),
+        _ => Err(err("unsupported_profile", "Unknown execution profile")),
     }
 }
 fn executable_digest(path: &Path) -> Result<String> {
@@ -675,27 +830,40 @@ fn fingerprint(metadata: &fs::Metadata) -> [u64; 7] {
         metadata.ctime_nsec() as u64,
     ]
 }
+#[cfg(unix)]
+const FILE_DIGESTS: usize = 4096;
 /// Bounded process-local verification cache. A grant is checked separately on
 /// every call; inode/size/mtime/ctime drift triggers a fresh streaming hash.
+/// When it is full the oldest paths leave first: each passage adds a few new files, and
+/// emptying it whole made the next call hash the model pack and the runtime again.
 fn file_digest(path: &Path) -> Result<String> {
+    // Read before the file is examined: only a file that has settled is kept (see
+    // `verified::SETTLED`).
+    #[cfg(unix)]
+    let now = verified::now();
     #[cfg(unix)]
     let before = fingerprint(&fs::metadata(path).map_err(io)?);
     #[cfg(unix)]
-    type HashCache = HashMap<PathBuf, ([u64; 7], String)>;
+    type HashCache = (
+        HashMap<PathBuf, ([u64; 7], String)>,
+        std::collections::VecDeque<PathBuf>,
+    );
     #[cfg(unix)]
     static VERIFIED: OnceLock<Mutex<HashCache>> = OnceLock::new();
     #[cfg(unix)]
     {
         let cache = VERIFIED
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(Default::default)
             .lock()
             .map_err(|_| err("internal_error", "Verification cache lock poisoned"))?;
-        if let Some((stat, digest)) = cache.get(path) {
+        if let Some((stat, digest)) = cache.0.get(path) {
             if *stat == before {
                 return Ok(digest.clone());
             }
         }
     }
+    #[cfg(test)]
+    verified::note(path, "hashed");
     let mut file = fs::File::open(path).map_err(io)?;
     let mut buffer = [0u8; 65536];
     let mut hasher = Sha256::new();
@@ -713,14 +881,25 @@ fn file_digest(path: &Path) -> Result<String> {
         if before != after {
             return Err(err("artifact_integrity", "File changed while hashing"));
         }
+        if !now.is_some_and(|now| verified::settled(&after, now)) {
+            return Ok(digest);
+        }
         let mut cache = VERIFIED
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(Default::default)
             .lock()
             .map_err(|_| err("internal_error", "Verification cache lock poisoned"))?;
-        if cache.len() >= 128 {
-            cache.clear();
+        let (digests, order) = &mut *cache;
+        if digests
+            .insert(path.to_path_buf(), (after, digest.clone()))
+            .is_none()
+        {
+            order.push_back(path.to_path_buf());
+            while order.len() > FILE_DIGESTS {
+                if let Some(old) = order.pop_front() {
+                    digests.remove(&old);
+                }
+            }
         }
-        cache.insert(path.to_path_buf(), (after, digest.clone()));
     }
     Ok(digest)
 }
@@ -795,6 +974,18 @@ fn profile_hash(store: &Store, p: &ExecutionProfile) -> Result<String> {
     Ok(sha(&canonical(&json!({"profile":p,"source":source}))?))
 }
 
+/// A gender as cast_candidates and voice_library version 2 give it; anything else, and every
+/// version-1 artifact, is unknown.
+fn gender(v: &Value) -> &str {
+    match v["gender"].as_str() {
+        Some(g @ ("female" | "male")) => g,
+        _ => "unknown",
+    }
+}
+/// The rule of whisperbook-contracts protocol.md, "Voices by gender": the narrator by the
+/// storyteller's gender, women and men on voices of their own gender in turn, everyone
+/// else on the other voices in turn. With every gender unknown, as with version-1 inputs,
+/// it is the 1.1.0 rule: the first voice narrates and the others take turns.
 fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<ArtifactRef>> {
     shape(p, &["cast_candidates", "voice_library"])?;
     let cast = typed(store, &p["cast_candidates"], "cast_candidates")?;
@@ -803,7 +994,6 @@ fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<A
     let first = voices
         .first()
         .ok_or_else(|| err("unsupported_voice", "Empty voice library"))?;
-    let voice_id = s(first, "voice_id")?;
     let language = s(first, "language")?.split('-').next().unwrap();
     let mut voice_ids = HashSet::new();
     let mut compatible = vec![];
@@ -819,35 +1009,88 @@ fn suggest(store: &Store, p: &Value, profile: &ExecutionProfile) -> Result<Vec<A
             && s(voice, "language")?.split('-').next() == Some(language)
             && voice["model_assets"] == first["model_assets"]
         {
-            compatible.push(id);
+            compatible.push((id, gender(voice)));
         }
     }
-    let characters = if profile.adapter_version == LEGACY_VERSION {
-        &compatible[..1]
-    } else if compatible.len() > 1 {
-        &compatible[1..]
-    } else {
-        &compatible[..]
-    };
     let mut candidates = a(&cast, "candidates")?
         .iter()
-        .map(|c| s(c, "candidate_id"))
+        .map(|c| Ok((s(c, "candidate_id")?, gender(c))))
         .collect::<Result<Vec<_>>>()?;
-    if profile.adapter_version != LEGACY_VERSION {
+    let legacy = profile.adapter_version == LEGACY_VERSION;
+    if !legacy {
         candidates.sort_unstable();
     }
     let mut unique = HashSet::new();
     if candidates
         .iter()
-        .any(|id| id.is_empty() || !unique.insert(*id))
+        .any(|(id, _)| id.is_empty() || !unique.insert(*id))
     {
         return Err(err(
             "invalid_request",
             "Candidate IDs must be nonempty and unique",
         ));
     }
-    let assignments = candidates.iter().enumerate().map(|(i, id)| json!({"speaker_kind":"candidate","candidate_id":id,"voice_id":characters[i % characters.len()]})).collect::<Vec<_>>();
-    Ok(vec![store.put_json(&artifact("voice_assignment",json!({"cast_candidates":p["cast_candidates"],"voice_library":p["voice_library"],"assignments":assignments,"narrator_voice_id":voice_id})))?])
+    let storyteller = match cast["storyteller_gender"].as_str() {
+        Some(g @ ("female" | "male")) => g,
+        _ => "unknown",
+    };
+    // 0.1.0 read every character with the narrator's voice; it stays so.
+    let narrator = if legacy {
+        s(first, "voice_id")?
+    } else {
+        compatible
+            .iter()
+            .find(|(_, g)| storyteller != "unknown" && *g == storyteller)
+            .map(|(id, _)| *id)
+            .unwrap_or(s(first, "voice_id")?)
+    };
+    let all: Vec<&str> = compatible.iter().map(|(id, _)| *id).collect();
+    let pool: Vec<&str> = if legacy {
+        all[..1].to_vec()
+    } else {
+        match all
+            .iter()
+            .copied()
+            .filter(|id| *id != narrator)
+            .collect::<Vec<_>>()
+        {
+            rest if rest.is_empty() => all.clone(),
+            rest => rest,
+        }
+    };
+    let mut chosen: HashMap<&str, &str> = HashMap::new();
+    if !legacy {
+        fn of<'a>(ids: &[&'a str], compatible: &[(&str, &str)], wanted: &str) -> Vec<&'a str> {
+            ids.iter()
+                .copied()
+                .filter(|id| compatible.iter().any(|(v, g)| v == id && *g == wanted))
+                .collect()
+        }
+        for wanted in ["female", "male"] {
+            let own = match of(&pool, &compatible, wanted) {
+                v if v.is_empty() => of(&all, &compatible, wanted),
+                v => v,
+            };
+            if own.is_empty() {
+                continue;
+            }
+            for (i, (id, _)) in candidates.iter().filter(|(_, g)| *g == wanted).enumerate() {
+                chosen.insert(id, own[i % own.len()]);
+            }
+        }
+    }
+    let mut rest = 0;
+    let assignments = candidates
+        .iter()
+        .map(|(id, _)| {
+            let voice = *chosen.entry(id).or_insert_with(|| {
+                rest += 1;
+                pool[(rest - 1) % pool.len()]
+            });
+            json!({"speaker_kind":"candidate","candidate_id":id,"voice_id":voice})
+        })
+        .collect::<Vec<_>>();
+    Ok(vec![store.put_json(&artifact("voice_assignment",json!({"cast_candidates":p["cast_candidates"],"voice_library":p["voice_library"],"assignments":assignments,"narrator_voice_id":narrator})))?])
 }
 /// Normative synthesis identity; provenance-only script/map/logical voice IDs are excluded.
 pub fn synthesis_projection(
@@ -865,47 +1108,6 @@ pub fn synthesis_projection(
     Ok(
         json!({"operation_id":"voice.synthesize","operation_version":1,"engine_text":render["engine_text"],"language":render["language"],"voice_binding":{"engine_id":render["engine_id"],"preset_id":render["preset_id"],"model_assets":render["model_assets"]},"execution_profile":profile,"output_settings":output_settings,"context":render.get("context").cloned().unwrap_or(json!([])),"variant_id":render["variant_id"],"required_features":features}),
     )
-}
-fn find_voice(store: &Store, script: &Value, u: &Value) -> Result<Value> {
-    let assignment = typed(store, &script["voice_assignment"], "voice_assignment")?;
-    let lib = typed(store, &assignment["voice_library"], "voice_library")?;
-    a(&lib, "voices")?
-        .iter()
-        .find(|v| v["voice_id"] == u["voice_id"])
-        .cloned()
-        .ok_or_else(|| err("unsupported_voice", "Voice missing from immutable library"))
-}
-/// Whether this engine and voice may speak `language`. Tags match the engine's advertised
-/// languages exactly and ASCII case-insensitively, with no prefix or region fallback.
-/// Single-language voices (Piper, system voices) only speak their own tag; the voice-library
-/// language describes the voice, not the text, so multilingual engines ignore it.
-fn language_supported(store: &Store, engine: &str, voice: &Value, language: &str) -> Result<()> {
-    let primary = |l: &str| l.split('-').next().unwrap_or("").to_owned();
-    let mut ok = language_listed(engine_languages(engine), language);
-    match engine {
-        "piper-vits" => ok &= s(voice, "language")?.eq_ignore_ascii_case(language),
-        "system-say" | "android-system-tts" => {
-            ok &= primary(s(voice, "language")?).eq_ignore_ascii_case(&primary(language))
-        }
-        "external-native" => {
-            ok &= language_listed(
-                &a(&external_config(store)?, "languages")?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>(),
-                language,
-            )
-        }
-        _ => {}
-    }
-    if ok {
-        Ok(())
-    } else {
-        Err(err(
-            "unsupported_language",
-            format!("Engine or voice is not advertised for render language {language}"),
-        ))
-    }
 }
 fn prepare(
     store: &Store,
@@ -963,43 +1165,6 @@ fn prepare(
                 "Utterance is absent from frozen script",
             )
         })?;
-    // Script version 2: the render language is `read_as` when present, else the utterance
-    // `language` (the language of its text). It decides support before the text is read;
-    // there is no fallback to the voice's language or to another language.
-    let per_utterance = script["schema_version"] == 2;
-    let utterance_language = if per_utterance {
-        let nonempty = |key: &str| -> Result<Option<&str>> {
-            match u.get(key) {
-                None => Ok(None),
-                Some(v) => v
-                    .as_str()
-                    .filter(|l| !l.is_empty())
-                    .map(Some)
-                    .ok_or_else(|| {
-                        err(
-                            "invalid_request",
-                            format!("Script version 2 utterance {key} must be a nonempty string"),
-                        )
-                    }),
-            }
-        };
-        let text_language = nonempty("language")?.ok_or_else(|| {
-            err(
-                "invalid_request",
-                "Script version 2 requires a nonempty utterance language",
-            )
-        })?;
-        let render_language = nonempty("read_as")?.unwrap_or(text_language);
-        language_supported(
-            store,
-            engine(profile)?,
-            &find_voice(store, &script, u)?,
-            render_language,
-        )?;
-        Some(render_language)
-    } else {
-        None
-    };
     let text = s(u, "text")?;
     if (if legacy {
         text.is_empty()
@@ -1009,12 +1174,7 @@ fn prepare(
     {
         return Err(err("limit_exceeded", "Empty or oversized utterance"));
     }
-    let reading = typed(store, &script["reading_book"], "reading_book")?;
-    let block = a(&reading, "blocks")?
-        .iter()
-        .find(|b| b["block_id"] == u["block_id"])
-        .ok_or_else(|| err("invalid_range", "Unknown script block"))?;
-    let block_text = s(block, "text")?;
+    let block_text = store.block_text(&script["reading_book"], &u["block_id"])?;
     let start = u["range"]["start"]
         .as_u64()
         .ok_or_else(|| err("invalid_range", "Missing start"))? as usize;
@@ -1027,7 +1187,12 @@ fn prepare(
             "Utterance text differs from its UTF-8 reading range",
         ));
     }
-    let voice = &find_voice(store, &script, u)?;
+    let assignment = typed(store, &script["voice_assignment"], "voice_assignment")?;
+    let lib = typed(store, &assignment["voice_library"], "voice_library")?;
+    let voice = a(&lib, "voices")?
+        .iter()
+        .find(|v| v["voice_id"] == u["voice_id"])
+        .ok_or_else(|| err("unsupported_voice", "Voice missing from immutable library"))?;
     let e = engine(profile)?;
     if s(voice, "engine_id")? != e {
         return Err(err(
@@ -1035,12 +1200,10 @@ fn prepare(
             "Voice engine does not match execution profile",
         ));
     }
-    let voice_language = s(voice, "language")?;
-    let language = utterance_language.unwrap_or(voice_language);
-    if !per_utterance
-        && !["en", "fr"]
-            .iter()
-            .any(|tag| language == *tag || language.starts_with(&format!("{tag}-")))
+    let language = s(voice, "language")?;
+    if !["en", "fr"]
+        .iter()
+        .any(|tag| language == *tag || language.starts_with(&format!("{tag}-")))
     {
         return Err(err(
             "unsupported_language",
@@ -1064,7 +1227,7 @@ fn prepare(
     let hash = profile_hash(store, profile)?;
     if e == "supertonic3" {
         supertonic::validate_assets(profile)?;
-        if !language_listed(engine_languages(e), language) {
+        if !["en", "fr"].contains(&language) {
             return Err(err(
                 "unsupported_language",
                 "Supertonic supports exact en/fr tags",
@@ -1095,7 +1258,7 @@ fn prepare(
     }
     if e == "piper-vits" {
         piper::validate_assets(profile)?;
-        if !language_listed(engine_languages(e), language)
+        if language != "fr"
             || !piper::pack()["voices"]
                 .as_array()
                 .unwrap()
@@ -1137,9 +1300,13 @@ fn prepare(
             ));
         }
     }
-    let (engine_text, segments, realization) = if let Some(policy) = reading_enabled(profile)? {
-        let normalized = reading::normalize_policy(text, language, start, e, policy)?;
-        (normalized.text, normalized.segments, policy.to_owned())
+    let (engine_text, segments, realization) = if reading_enabled(profile)? {
+        let normalized = reading::normalize(text, language, start, e)?;
+        (
+            normalized.text,
+            normalized.segments,
+            reading::PROFILE.to_owned(),
+        )
     } else {
         let (text, segments) = normalize_revision(text, e, start, legacy)?;
         (
@@ -1182,17 +1349,8 @@ fn prepare(
         "render_request",
         json!({"script":p["script"],"realized_text_map":map,"utterance_id":id,"engine_text":engine_text,"voice_id":u["voice_id"],"engine_id":e,"preset_id":voice["preset_id"],"language":language,"model_assets":assets,"settings":resolved_settings,"variant_id":variant}),
     );
-    // Only voice.prepare can carry the feature token; a synthesize request cannot, so
-    // the helper key must equal the key of the request that will synthesize it.
-    let key_features: Vec<String> = features
-        .iter()
-        .filter(|f| *f != BLOCK_LANGUAGE)
-        .cloned()
-        .collect();
     let key = sha(&canonical(&synthesis_projection(
-        &render,
-        profile,
-        &key_features,
+        &render, profile, features,
     )?)?);
     render["settings"]["effective_key"] = json!(key);
     let r = store.put_json(&render)?;
@@ -1269,43 +1427,7 @@ fn speech_guard(pcm: &[i16], rate: u32) -> Result<()> {
     }
     Ok(())
 }
-/// Per-take duration screen, calibrated on the voice-engine benchmark: a take
-/// is too long above `chars / 7 + 1 s` (run-on) and too short above 28 chars/s
-/// (dropped words). The allowance keeps very short lines from being flagged.
-const DURATION_SLOW_CHARS_PER_SECOND: f64 = 7.0;
-const DURATION_FAST_CHARS_PER_SECOND: f64 = 28.0;
-const DURATION_ALLOWANCE_SECONDS: f64 = 1.0;
-/// `speed_factor` is the effective speaking-rate multiplier of the request
-/// (1.0 = normal); durations are rescaled so the bounds describe normal speed.
-fn duration_screen(chars: usize, seconds: f64, speed_factor: f64) -> Option<&'static str> {
-    if chars == 0 {
-        return None;
-    }
-    let seconds = seconds * speed_factor;
-    let chars = chars as f64;
-    if seconds > chars / DURATION_SLOW_CHARS_PER_SECOND + DURATION_ALLOWANCE_SECONDS {
-        Some("too long")
-    } else if chars / seconds > DURATION_FAST_CHARS_PER_SECOND {
-        Some("too short")
-    } else {
-        None
-    }
-}
-const NORMAL_RATE_WPM: f64 = 175.0;
-/// Effective speed multiplier of a render request: neural `speed`, else `rate_wpm / 175`.
-fn speed_factor(render: &Value) -> Option<f64> {
-    let settings = &render["settings"];
-    settings["speed"]
-        .as_f64()
-        .or_else(|| settings["rate_wpm"].as_f64().map(|w| w / NORMAL_RATE_WPM))
-        .filter(|f| f.is_finite() && *f > 0.0)
-}
-fn audio_observations(
-    pcm: &[i16],
-    rate: u32,
-    text: &str,
-    speed_factor: Option<f64>,
-) -> Result<Vec<Value>> {
+fn audio_observations(pcm: &[i16], rate: u32, text: &str) -> Result<Vec<Value>> {
     let m = measure_audio(pcm, rate)?;
     let mut observations = vec![
         json!({"code":"audio_signal_measurements","severity":"info","message":format!("Exact PCM measurements (silence |sample| <= 32; near-full-scale |sample| >= 32760): {}. Signal checks do not assess intelligibility or narration quality.",serde_json::to_string(&m).map_err(io)?)}),
@@ -1316,13 +1438,9 @@ fn audio_observations(
     if m.clipping_fraction > 0.01 {
         observations.push(json!({"code":"near_full_scale_audio","severity":"warning","message":"More than 1% of PCM samples are near full scale; review the take for clipping before export."}));
     }
-    if speed_factor.is_none() && !text.is_empty() {
-        observations.push(json!({"code":"duration_screen_skipped","severity":"info","message":"The request carries no speed or rate_wpm setting, so the duration screen was not applied."}));
-    }
-    if let Some(finding) =
-        speed_factor.and_then(|f| duration_screen(text.chars().count(), m.duration_seconds, f))
-    {
-        observations.push(json!({"code":"implausible_duration","severity":"warning","message":format!("Speech duration is {finding} for the {} characters of submitted engine text (screen: audio longer than characters/{DURATION_SLOW_CHARS_PER_SECOND} + {DURATION_ALLOWANCE_SECONDS} s, or more than {DURATION_FAST_CHARS_PER_SECOND} characters/second); review the take. This heuristic is not speech alignment.",text.chars().count())}));
+    let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+    if letters >= 20 && !(1.0..=100.0).contains(&(letters as f64 / m.duration_seconds)) {
+        observations.push(json!({"code":"implausible_duration","severity":"warning","message":"Speech duration is outside a broad 1–100 alphanumeric characters/second screening range for at least 20 characters; review the take. This heuristic is not speech alignment."}));
     }
     Ok(observations)
 }
@@ -1506,7 +1624,6 @@ fn synthesize(
     p: &Value,
     profile: &ExecutionProfile,
     limits: &Limits,
-    emit: &mut impl FnMut(Value),
     features: &[String],
 ) -> Result<Vec<ArtifactRef>> {
     shape(p, &["render_request"])?;
@@ -1529,17 +1646,11 @@ fn synthesize(
     if r["engine_id"] != "diagnostic" {
         speech_guard(&pcm, rate)?;
     }
-    // The engine's complete immutable PCM is the timeline. Commit each exact chunk before announcing it.
-    let mut start = 0;
-    for chunk in pcm.chunks((rate as usize / 5).max(1)) {
-        limits.check()?;
-        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let audio = store.put("whisperbook.audio_bytes", "audio/pcm", &bytes)?;
-        emit(
-            json!({"type":"audio_chunk","audio":audio,"sample_range":{"sample_rate":rate,"start_frame":start,"end_frame":start+chunk.len()},"channels":1,"encoding":"pcm_s16le","durability":"committed"}),
-        );
-        start += chunk.len();
-    }
+    // The take's WAV is the passage's only stored audio. Until 1.1.4 every 0.2 s of it was also
+    // stored as its own audio/pcm object and announced in an audio_chunk event. Nothing read
+    // them: the engine returns the whole passage before any chunk exists, hosts take the
+    // completed result, and no take names a chunk, so they doubled each passage's bytes.
+    limits.check()?;
     let audio = store.put("whisperbook.audio_bytes", "audio/wav", &wav(&pcm, rate)?)?;
     let take=store.put_json(&artifact("take",json!({"render_request":p["render_request"],"audio":audio,"take_id":uuid::Uuid::new_v4().to_string(),"sample_rate":rate,"channels":1,"sample_frames":pcm.len(),"encoding":"wav","variant_id":r["variant_id"]})))?;
     Ok(vec![take, audio])
@@ -1577,9 +1688,17 @@ const OPENERS: [char; 10] = ['"', '\'', '«', '“', '‘', '(', '[', '{', '—'
 /// decimal or a glued ellipsis end nothing. It is no end either after a title abbreviation
 /// ("Dr. Smith"), or when the text after the whitespace goes on in lower case ("e.g. apples",
 /// "He paused… then", "“Stop!” he cried"). Every text timed before is still timed.
+#[cfg(test)]
 fn single_sentence(text: &str) -> bool {
+    sentence_cuts(text).is_empty()
+}
+/// Byte offsets where each sentence after the first starts in `text`, cut exactly where
+/// [`single_sentence`] finds a sentence end: after the terminator, its closing quotes and the
+/// whitespace that follows, at the next sentence's first character (an opening quote included).
+fn sentence_cuts(text: &str) -> Vec<usize> {
     let closing = closing_quotes(text);
     let chars: Vec<_> = text.char_indices().collect();
+    let mut cuts = vec![];
     let mut i = 0;
     while i < chars.len() {
         let (offset, c) = chars[i];
@@ -1606,10 +1725,41 @@ fn single_sentence(text: &str) -> bool {
         match chars.get(next) {
             None => break,
             Some((_, first)) if first.is_lowercase() => i = next,
-            Some(_) => return false,
+            Some(_) => {
+                let start = (i..chars.len())
+                    .find(|&k| !chars[k].1.is_whitespace())
+                    .map_or(text.len(), |k| chars[k].0);
+                cuts.push(start);
+                i = next;
+            }
         }
     }
-    true
+    cuts
+}
+/// Whether a take's text ends a sentence: past closing quotes, brackets and spaces, its last
+/// character is a terminator. A piece cut before its speech tag ("Very well," she said) does
+/// not, nor does one cut at a colon.
+pub(crate) fn ends_sentence(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || CLOSERS.contains(&c))
+        .ends_with(TERMINATORS)
+}
+/// One interval per sentence of a passage take: text ranges `[0,c1)`, `[c1,c2)`, …, `[ck,len)`,
+/// and frame boundaries shared out by each sentence's character count over the take's speech,
+/// its first `speech` frames; the last sentence also holds the pause after it, up to `frames`.
+/// An estimate, not an alignment: the timing that carries it says so.
+fn passage_intervals(text: &str, cuts: &[usize], speech: u64, frames: u64) -> Vec<Value> {
+    let total = text.chars().count().max(1) as u128;
+    let frame_at =
+        |byte: usize| (u128::from(speech) * text[..byte].chars().count() as u128 / total) as u64;
+    let starts = std::iter::once(0).chain(cuts.iter().copied());
+    let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
+    starts
+        .zip(ends)
+        .map(|(start, end)| {
+            let end_frame = if end == text.len() { frames } else { frame_at(end) };
+            json!({"text_range":{"start":start,"end":end},"start_frame":frame_at(start),"end_frame":end_frame})
+        })
+        .collect()
 }
 /// Byte offsets of the closing quotation marks of `text`, paired as the independent Cast
 /// adapter pairs them (without importing its implementation): a mark closes the innermost
@@ -1662,8 +1812,10 @@ fn timing(store: &Store, p: &Value) -> Result<Vec<ArtifactRef>> {
     let r = typed(store, &p["render_request"], "render_request")?;
     let (take, pcm, rate) = validated_take(store, &p["take"], &p["render_request"])?;
     let text = s(&r, "engine_text")?;
-    if !single_sentence(text) {
-        return Err(err("unsupported_timing","Only explicit single-sentence utterance boundary timing is available; no forced alignment"));
+    let cuts = sentence_cuts(text);
+    if !cuts.is_empty() {
+        // A passage of several sentences: estimated sentence bounds, labelled as an estimate.
+        return Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"sentence-share-estimate","confidence":0.0,"granularity":"sentence","intervals":passage_intervals(text,&cuts,supertonic::speech_end(&pcm,rate) as u64,pcm.len() as u64)})))?]);
     }
     Ok(vec![store.put_json(&artifact("timing",json!({"take":p["take"],"audio":take["audio"],"render_request":p["render_request"],"sample_rate":rate,"method":"utterance-boundary","confidence":0.0,"granularity":"sentence","intervals":[{"text_range":{"start":0,"end":text.len()},"start_frame":0,"end_frame":pcm.len()}]})))?])
 }
@@ -1844,50 +1996,40 @@ pub fn execute(
     };
     let req = &invocation.request;
     let run = || -> Result<(Store, Vec<ArtifactRef>)> {
-        // The request schema comes first: a version-2 Script is only valid with its token.
-        if req.operation_id == "voice.prepare"
-            && req.payload["script"]["schema_version"] == 2
-            && !req.required_features.iter().any(|f| f == BLOCK_LANGUAGE)
-        {
-            return Err(err(
-                "invalid_request",
-                "Script version 2 requires reading.block_language.v1",
-            ));
-        }
         if req.operation_version != 1 {
             return Err(err("unsupported_version", "Operation version must be 1"));
         }
         if req.execution_profile.adapter_id != ADAPTER
-            || ![VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
+            || !([VERSION, LEGACY_VERSION, TYPOGRAPHY_VERSION]
                 .contains(&req.execution_profile.adapter_version.as_str())
+                || PRIOR_VERSIONS.contains(&req.execution_profile.adapter_version.as_str()))
         {
             return Err(err(
                 "unsupported_profile",
                 "Adapter identity/version mismatch",
             ));
         }
-        // A required feature must be honoured by the request's own profile entry; the
-        // dereferenced-grants token is a capability only and is never required.
-        let accepted = |f: &str| {
-            f != GRANTS_DEREFERENCED
-                && entry_features(
-                    &req.operation_id,
-                    &req.execution_profile.profile_id,
-                    &req.execution_profile.adapter_version,
-                )
-                .contains(&f)
-        };
-        if req.required_features.iter().any(|f| !accepted(f)) {
+        if req
+            .required_features
+            .iter()
+            .any(|f| f != "diagnostic.audio" || req.execution_profile.profile_id != "diagnostic-v1")
+        {
             return Err(err(
                 "unsupported_feature",
-                "Required feature is not honoured by this operation and profile entry",
+                "No required optional semantics negotiated in v1",
             ));
         }
         settings(&req.execution_profile)?;
         engine(&req.execution_profile)?;
         limits.check()?;
         let store = Store::new(root, req.input_artifacts.clone())?;
-        verify_dereferenced(&store, req)?;
+        let mut seen = HashSet::new();
+        for r in refs(&req.payload)?
+            .into_iter()
+            .chain(req.execution_profile.model_assets.clone())
+        {
+            store.verify_tree(&r, &mut seen)?;
+        }
         event(
             json!({"type":"progress","done":0,"total":1,"message":"Validated explicit artifact grants"}),
         );
@@ -1905,7 +2047,6 @@ pub fn execute(
                 &req.payload,
                 &req.execution_profile,
                 &limits,
-                &mut event,
                 &req.required_features,
             )?,
             "voice.timing" => timing(&store, &req.payload)?,
@@ -1930,7 +2071,7 @@ pub fn execute(
             let diagnostic = req.execution_profile.profile_id == "diagnostic-v1";
             let mut quality = vec![];
             if ["voice.prepare", "voice.synthesize"].contains(&req.operation_id.as_str())
-                && reading_enabled(&req.execution_profile)?.is_some()
+                && reading_enabled(&req.execution_profile)?
             {
                 let render = if req.operation_id == "voice.prepare" {
                     let render = output
@@ -1947,12 +2088,11 @@ pub fn execute(
                     .find(|u| u["utterance_id"] == render["utterance_id"])
                     .unwrap();
                 quality.extend(
-                    reading::normalize_policy(
+                    reading::normalize(
                         s(utterance, "text")?,
                         s(&render, "language")?,
                         utterance["range"]["start"].as_u64().unwrap() as usize,
                         s(&render, "engine_id")?,
-                        reading_enabled(&req.execution_profile)?.unwrap_or(reading::PROFILE),
                     )?
                     .warnings,
                 );
@@ -1962,14 +2102,9 @@ pub fn execute(
                     let (pcm, rate) = decode_wav(&store.read_verified(audio)?)?;
                     let render = typed(&store, &req.payload["render_request"], "render_request")?;
                     if render["engine_id"] == "diagnostic" {
-                        quality.extend(audio_observations(&pcm, rate, "", None)?);
+                        quality.extend(audio_observations(&pcm, rate, "")?);
                     } else {
-                        quality.extend(audio_observations(
-                            &pcm,
-                            rate,
-                            s(&render, "engine_text")?,
-                            speed_factor(&render),
-                        )?);
+                        quality.extend(audio_observations(&pcm, rate, s(&render, "engine_text")?)?);
                     }
                 }
             }
@@ -2026,9 +2161,6 @@ pub fn execute_json(
 
 /// Execute through the portable C interface. Both inputs must be valid NUL-terminated UTF-8.
 /// Returned NDJSON is allocated by this library and must be released with wb_voice_free.
-/// An invocation that is a JSON object whose `action` is `"describe"` is answered with the
-/// capability document of [`describe`] as one line of JSON; `store_path` may then be null
-/// and is not used. Anything else is executed as an Invocation.
 /// # Safety
 /// Pointers must remain valid for this call; store_path must identify host-authorized storage.
 #[no_mangle]
@@ -2037,19 +2169,13 @@ pub unsafe extern "C" fn wb_voice_call(
     invocation_json: *const std::ffi::c_char,
 ) -> *mut std::ffi::c_char {
     let result = std::panic::catch_unwind(|| {
-        if invocation_json.is_null() {
-            return Err("null input".to_string());
-        }
-        let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        if serde_json::from_str::<Value>(text).is_ok_and(|v| v["action"] == "describe") {
-            return Ok(format!("{}\n", describe()));
-        }
-        if store_path.is_null() {
+        if store_path.is_null() || invocation_json.is_null() {
             return Err("null input".to_string());
         }
         let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
             .to_str()
             .map_err(|e| e.to_string())?;
         let mut output = String::new();
@@ -2097,144 +2223,6 @@ mod audio_quality_tests {
         );
     }
     #[test]
-    fn single_language_engines_do_not_fall_back_to_the_voice_language() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), vec![]).unwrap();
-        let voice = json!({"language":"fr"});
-        assert!(language_supported(&store, "piper-vits", &voice, "fr").is_ok());
-        let e = language_supported(&store, "piper-vits", &voice, "en").unwrap_err();
-        assert_eq!(e.code, "unsupported_language");
-        assert!(language_supported(&store, "piper-vits", &json!({"language":"en"}), "en").is_err());
-        assert!(language_supported(&store, "supertonic3", &voice, "en").is_ok());
-        assert!(language_supported(&store, "supertonic3", &voice, "de").is_err());
-        assert!(
-            language_supported(&store, "system-say", &json!({"language":"fr-FR"}), "fr").is_ok()
-        );
-        assert!(language_supported(&store, "system-say", &voice, "en").is_err());
-    }
-    #[test]
-    fn contract_capability_profile_vectors_hold_for_the_tag_matcher() {
-        let vectors: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/capability-profiles.json"))
-                .unwrap();
-        for case in vectors["tag_cases"].as_array().unwrap() {
-            let advertised: Vec<&str> = case["advertised"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t.as_str().unwrap())
-                .collect();
-            let matched = language_listed(&advertised, case["requested"].as_str().unwrap());
-            assert_eq!(matched, case["expected"] == "match", "{}", case["id"]);
-        }
-        // Entry resolution: the identical execution_profile tuple, its languages else the operation's.
-        let operation = &vectors["capabilities"]["operations"][0];
-        for case in vectors["cases"].as_array().unwrap() {
-            let entry = operation["profiles"].as_array().unwrap().iter().find(|e| {
-                [
-                    "profile_id",
-                    "adapter_id",
-                    "adapter_version",
-                    "model_assets",
-                    "settings",
-                ]
-                .iter()
-                .all(|k| e[*k] == case["profile"][*k])
-            });
-            // No entry with that exact tuple: nothing is advertised, so the request is unsupported.
-            let Some(entry) = entry else {
-                assert_eq!(case["expected"], "unsupported", "{}", case["id"]);
-                continue;
-            };
-            if let Some(language) = case["language"].as_str() {
-                let languages = entry.get("languages").unwrap_or(&operation["languages"]);
-                let languages: Vec<&str> = languages
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|l| l.as_str().unwrap())
-                    .collect();
-                let accepted = language_listed(&languages, language);
-                assert_eq!(accepted, case["expected"] == "accept", "{}", case["id"]);
-            }
-        }
-    }
-    #[test]
-    fn describe_entries_and_the_engine_check_share_one_language_table() {
-        let d = describe();
-        for op in d["operations"].as_array().unwrap() {
-            for p in op["profiles"].as_array().unwrap() {
-                let engine = profile_engine(p["profile_id"].as_str().unwrap()).unwrap();
-                assert_eq!(p["languages"], json!(engine_languages(engine)));
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), vec![]).unwrap();
-        for engine in ["supertonic3", "diagnostic", "piper-vits"] {
-            for tag in [
-                "en", "EN", "fr", "Fr", "de", "fr-FR", "en-GB", "zh-Hant", "",
-            ] {
-                let voice = json!({"language":tag});
-                assert_eq!(
-                    language_supported(&store, engine, &voice, tag).is_ok(),
-                    language_listed(engine_languages(engine), tag),
-                    "{engine} {tag}"
-                );
-            }
-        }
-    }
-    #[test]
-    fn duration_screen_flags_run_ons_and_dropped_words_but_not_short_lines() {
-        assert_eq!(duration_screen(61, 19.5, 1.0), Some("too long"));
-        assert_eq!(duration_screen(125, 3.0, 1.0), Some("too short"));
-        for (chars, seconds) in [(8, 1.37), (117, 8.1), (35, 3.1), (19, 0.99)] {
-            assert_eq!(
-                duration_screen(chars, seconds, 1.0),
-                None,
-                "{chars}/{seconds}"
-            );
-        }
-        let pcm = vec![500; 8000 * 20];
-        let flagged = audio_observations(&pcm, 8000, &"a".repeat(61), Some(1.0)).unwrap();
-        assert!(flagged.iter().any(|q| q["code"] == "implausible_duration"));
-        let ok = audio_observations(&vec![500; 11000], 8000, "Attends.", Some(1.0)).unwrap();
-        assert!(!ok.iter().any(|q| q["code"] == "implausible_duration"));
-    }
-    #[test]
-    fn duration_screen_scales_with_speed_at_both_ends_of_each_range() {
-        // 117 chars in 8.1 s is plausible at normal speed (14.4 chars/s).
-        // neural speed 0.5..=2.0: slower speech takes proportionally longer.
-        for speed in [0.5, 2.0] {
-            assert_eq!(
-                duration_screen(117, 8.1 / speed, speed),
-                None,
-                "speed {speed}"
-            );
-        }
-        // rate_wpm 80..=400, normal 175.
-        for wpm in [80.0, 400.0] {
-            let factor = wpm / NORMAL_RATE_WPM;
-            assert_eq!(
-                duration_screen(117, 8.1 / factor, factor),
-                None,
-                "wpm {wpm}"
-            );
-        }
-        // Without scaling the same slow takes would have been flagged.
-        assert_eq!(duration_screen(35, 6.2, 1.0), Some("too long"));
-        assert_eq!(duration_screen(35, 6.2, 0.5), None);
-        // Real failures stay flagged under a non-default speed.
-        assert_eq!(duration_screen(61, 19.5 / 0.5, 0.5), Some("too long"));
-        assert_eq!(duration_screen(125, 3.0 / 2.0, 2.0), Some("too short"));
-        // Factor extraction from the render request.
-        assert_eq!(speed_factor(&json!({"settings":{"speed":0.5}})), Some(0.5));
-        assert_eq!(
-            speed_factor(&json!({"settings":{"rate_wpm":350}})),
-            Some(2.0)
-        );
-        assert_eq!(speed_factor(&json!({"settings":{}})), None);
-    }
-    #[test]
     fn conservative_guards_and_review_warnings_do_not_modify_pcm() {
         for pcm in [vec![0; 8000], vec![3; 8000], vec![500; 399]] {
             let failure = speech_guard(&pcm, 8000).unwrap_err();
@@ -2243,13 +2231,8 @@ mod audio_quality_tests {
         }
         let clipped = vec![i16::MIN; 8000];
         speech_guard(&clipped, 8000).unwrap();
-        let warnings = audio_observations(
-            &clipped,
-            8000,
-            "A sufficiently long spoken sentence.",
-            Some(1.0),
-        )
-        .unwrap();
+        let warnings =
+            audio_observations(&clipped, 8000, "A sufficiently long spoken sentence.").unwrap();
         assert!(warnings
             .iter()
             .any(|q| q["code"] == "near_full_scale_audio"));
@@ -2257,12 +2240,12 @@ mod audio_quality_tests {
         let mut mostly_silent = vec![0; 8000];
         mostly_silent[4000] = 500;
         speech_guard(&mostly_silent, 8000).unwrap();
-        assert!(audio_observations(&mostly_silent, 8000, "", None)
+        assert!(audio_observations(&mostly_silent, 8000, "")
             .unwrap()
             .iter()
             .any(|q| q["code"] == "mostly_silent_audio"));
         let brief = vec![500; 800];
-        assert!(audio_observations(&brief, 8000, &"a".repeat(30), Some(1.0))
+        assert!(audio_observations(&brief, 8000, &"a".repeat(30))
             .unwrap()
             .iter()
             .any(|q| q["code"] == "implausible_duration"));
@@ -2271,7 +2254,47 @@ mod audio_quality_tests {
 
 #[cfg(test)]
 mod sentence_tests {
-    use super::{closing_quotes, single_sentence};
+    use super::{
+        closing_quotes, ends_sentence, passage_intervals, sentence_cuts, single_sentence,
+        title_abbreviation, CLOSERS, OPENERS, TERMINATORS,
+    };
+    use serde_json::json;
+
+    /// `single_sentence` as 1.1.5 shipped it, before sentence_cuts.
+    fn single_sentence_1_1_5(text: &str) -> bool {
+        let closing = closing_quotes(text);
+        let chars: Vec<_> = text.char_indices().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let (offset, c) = chars[i];
+            i += 1;
+            if !TERMINATORS.contains(&c) || (c == '.' && title_abbreviation(&text[..offset])) {
+                continue;
+            }
+            while i < chars.len()
+                && (TERMINATORS.contains(&chars[i].1) || closing.contains(&chars[i].0))
+            {
+                i += 1;
+            }
+            if i < chars.len() && !chars[i].1.is_whitespace() {
+                continue;
+            }
+            let mut next = i;
+            while next < chars.len()
+                && (chars[next].1.is_whitespace()
+                    || CLOSERS.contains(&chars[next].1)
+                    || OPENERS.contains(&chars[next].1))
+            {
+                next += 1;
+            }
+            match chars.get(next) {
+                None => break,
+                Some((_, first)) if first.is_lowercase() => i = next,
+                Some(_) => return false,
+            }
+        }
+        true
+    }
 
     /// Whether the independent Cast adapter's rules split `text`, as one block, into exactly
     /// one sentence: its cut rule (book mode), copied here so the two can be compared.
@@ -2394,6 +2417,117 @@ mod sentence_tests {
         assert!(kept > 10_000 && gained > 10_000, "{kept} {gained}");
     }
 
+    #[test]
+    fn sentence_cuts_agree_with_single_sentence_on_every_case() {
+        let pieces = [
+            "a", "Bc", "dé", "É", "7", "3.14", "Mr", "mme", "St", "etc", "www", "x@y", " ", "  ",
+            ".", "!", "?", "…", "...", "\"", "'", "«", "»", "“", "”", "‘", "’", "(", ")", "—",
+            "l'a", "\u{a0}",
+        ];
+        let mut seed = 0x51f1_5e3a_77c1_9d03u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut one, mut more) = (0, 0);
+        for _ in 0..200_000 {
+            let text: String = (0..1 + next() % 9)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
+            let cuts = sentence_cuts(&text);
+            assert_eq!(cuts.is_empty(), single_sentence_1_1_5(&text), "{text:?}");
+            assert_eq!(
+                single_sentence(&text),
+                single_sentence_1_1_5(&text),
+                "{text:?}"
+            );
+            assert!(
+                cuts.windows(2).all(|w| w[0] < w[1])
+                    && cuts
+                        .iter()
+                        .all(|c| text.is_char_boundary(*c) && *c > 0 && *c < text.len()),
+                "{text:?} {cuts:?}"
+            );
+            if cuts.is_empty() {
+                one += 1
+            } else {
+                more += 1
+            }
+        }
+        assert!(one > 10_000 && more > 2_000, "{one} {more}");
+    }
+
+    #[test]
+    fn a_passage_is_timed_one_interval_per_sentence_by_character_share() {
+        let text = "Wait for what? See what? Thing?";
+        let cuts = sentence_cuts(text);
+        assert_eq!(cuts, [15, 25]);
+        assert_eq!(
+            passage_intervals(text, &cuts, 31_000, 31_000),
+            [
+                json!({"text_range":{"start":0,"end":15},"start_frame":0,"end_frame":15000}),
+                json!({"text_range":{"start":15,"end":25},"start_frame":15000,"end_frame":25000}),
+                json!({"text_range":{"start":25,"end":31},"start_frame":25000,"end_frame":31000}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_passage_is_shared_over_its_speech_and_its_last_sentence_keeps_the_pause() {
+        let text = "Wait for what? See what? Thing?";
+        let cuts = sentence_cuts(text);
+        assert_eq!(
+            passage_intervals(text, &cuts, 31_000, 40_000),
+            [
+                json!({"text_range":{"start":0,"end":15},"start_frame":0,"end_frame":15000}),
+                json!({"text_range":{"start":15,"end":25},"start_frame":15000,"end_frame":25000}),
+                json!({"text_range":{"start":25,"end":31},"start_frame":25000,"end_frame":40000}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_take_ends_a_sentence_after_its_terminator_and_closing_quotes() {
+        for text in [
+            "It was okay.",
+            "\"I'll have to report this...\"",
+            "Visions of sugar plums, etc.",
+            "\"Why?\" ",
+            "Stop!»",
+            "No…",
+            "“Then send him around.”",
+        ] {
+            assert!(ends_sentence(text), "{text:?}");
+        }
+        for text in [
+            "\"Very well,\"",
+            "\"Good night\"",
+            "and I shook my head slowly",
+            "she said:",
+            "",
+        ] {
+            assert!(!ends_sentence(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn passage_timing_cuts_where_cast_cuts() {
+        let text = "“Dr. Smith came. He sat.” ";
+        let cuts = sentence_cuts(text);
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(&text[..cuts[0]], "“Dr. Smith came. ");
+        let intervals = passage_intervals(text, &cuts, 26_000, 26_000);
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals[1]["text_range"],
+            json!({"start":cuts[0],"end":text.len()})
+        );
+        assert_eq!(intervals[1]["end_frame"], 26_000);
+        assert!(sentence_cuts("“Stop!” he cried.").is_empty());
+    }
+
     /// Cast makes the utterances Voice times. Whatever it keeps as one sentence, Voice times,
     /// so a book's preparation never stops at a sentence Cast handed over whole.
     #[test]
@@ -2426,5 +2560,63 @@ mod sentence_tests {
             }
         }
         assert!(one > 10_000 && more > 5_000, "{one} {more}");
+    }
+}
+
+#[cfg(test)]
+mod find_block_tests {
+    use super::*;
+
+    #[test]
+    fn the_block_found_in_the_bytes_is_the_decoded_books() {
+        let ids = [
+            json!("b0"),
+            json!("b1"),
+            json!("b9"),
+            json!(1),
+            json!(null),
+            json!(["b0"]),
+            json!({"x":"b0"}),
+            json!("é"),
+            json!("\"q"),
+        ];
+        let books = [
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"language":"en","blocks":[{"block_id":"b0","text":"First."},{"block_id":"b1","text":"Second.","language":"fr"}]}),
+            // The first of two blocks with one id; elements that are not objects; ids of other
+            // types, escapes and non-ASCII text; a nested `blocks` that is never read.
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":[7,"b0",[],{"text":"No id."},{"block_id":1,"text":"Number."},{"block_id":"b1","text":"Once \"quoted\"\n."},{"block_id":"b1","text":"Twice."},{"block_id":"é","text":"Accent 😀."},{"block_id":"\"q","text":"Quote."},{"block_id":["b0"],"text":"Array id."},{"block_id":{"x":"b0"},"text":"Object id."}],"raw_book":{"schema_id":"whisperbook.raw_book","schema_version":1,"sha256":"0","byte_length":1,"media_type":"application/json"},"z":{"blocks":[{"block_id":"b9","text":"Nested."}]}}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":[]}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":{"block_id":"b0"}}),
+            json!({"schema_id":"whisperbook.reading_book","schema_version":1,"blocks":"b0"}),
+        ];
+        for book in &books {
+            let bytes = canonical(book).unwrap();
+            for id in &ids {
+                let decoded = book["blocks"]
+                    .as_array()
+                    .and_then(|blocks| blocks.iter().find(|b| b["block_id"] == *id).cloned());
+                assert_eq!(find_block(&bytes, id), decoded, "{id} in {book}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_that_do_not_decode_find_no_block() {
+        for bytes in [
+            &b""[..],
+            b"[]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}]} {}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"},]}",
+            b"{\"blocks\":[{\"block_id\":\"b0\",\"text\":\"x\"}],\"z\":}",
+        ] {
+            assert_eq!(
+                find_block(bytes, &json!("b0")),
+                None,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 }

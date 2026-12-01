@@ -1,0 +1,299 @@
+{
+ "description": "voice.suggest vectors copied from whisperbook-contracts conformance/candidate-gender.json at 62dc49e (feature/gendered-voices). Copy them again when that file changes.",
+ "supertonic": [
+  {
+   "voice_id": "0",
+   "gender": "female"
+  },
+  {
+   "voice_id": "1",
+   "gender": "female"
+  },
+  {
+   "voice_id": "2",
+   "gender": "female"
+  },
+  {
+   "voice_id": "3",
+   "gender": "female"
+  },
+  {
+   "voice_id": "4",
+   "gender": "female"
+  },
+  {
+   "voice_id": "5",
+   "gender": "male"
+  },
+  {
+   "voice_id": "6",
+   "gender": "male"
+  },
+  {
+   "voice_id": "7",
+   "gender": "male"
+  },
+  {
+   "voice_id": "8",
+   "gender": "male"
+  },
+  {
+   "voice_id": "9",
+   "gender": "male"
+  }
+ ],
+ "suggest_cases": [
+  {
+   "id": "male-storyteller-and-a-mostly-male-cast",
+   "voices": "supertonic",
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "male",
+    "c02": "male",
+    "c03": "female",
+    "c04": "unknown",
+    "c05": "male",
+    "c06": "male",
+    "c07": "male",
+    "c08": "female",
+    "c09": "unknown"
+   },
+   "narrator_voice_id": "5",
+   "assignments": {
+    "c01": "6",
+    "c02": "7",
+    "c03": "0",
+    "c04": "0",
+    "c05": "8",
+    "c06": "9",
+    "c07": "6",
+    "c08": "1",
+    "c09": "1"
+   }
+  },
+  {
+   "id": "unknown-storyteller-keeps-the-first-voice",
+   "voices": "supertonic",
+   "storyteller_gender": "unknown",
+   "candidates": {
+    "c01": "male",
+    "c02": "female",
+    "c03": "unknown"
+   },
+   "narrator_voice_id": "0",
+   "assignments": {
+    "c01": "5",
+    "c02": "1",
+    "c03": "1"
+   }
+  },
+  {
+   "id": "female-storyteller-takes-the-first-female-voice",
+   "voices": "supertonic",
+   "storyteller_gender": "female",
+   "candidates": {
+    "c01": "female",
+    "c02": "female",
+    "c03": "female",
+    "c04": "female",
+    "c05": "female"
+   },
+   "narrator_voice_id": "0",
+   "assignments": {
+    "c01": "1",
+    "c02": "2",
+    "c03": "3",
+    "c04": "4",
+    "c05": "1"
+   }
+  },
+  {
+   "id": "every-gender-unknown-is-the-1.1-round-robin",
+   "voices": "supertonic",
+   "storyteller_gender": "unknown",
+   "candidates": {
+    "c01": "unknown",
+    "c02": "unknown",
+    "c03": "unknown",
+    "c04": "unknown",
+    "c05": "unknown",
+    "c06": "unknown",
+    "c07": "unknown",
+    "c08": "unknown",
+    "c09": "unknown",
+    "c10": "unknown"
+   },
+   "narrator_voice_id": "0",
+   "assignments": {
+    "c01": "1",
+    "c02": "2",
+    "c03": "3",
+    "c04": "4",
+    "c05": "5",
+    "c06": "6",
+    "c07": "7",
+    "c08": "8",
+    "c09": "9",
+    "c10": "1"
+   }
+  },
+  {
+   "id": "unknown-voices-are-the-1.1-round-robin",
+   "voices": [
+    {
+     "voice_id": "a",
+     "gender": "unknown"
+    },
+    {
+     "voice_id": "b",
+     "gender": "unknown"
+    },
+    {
+     "voice_id": "c",
+     "gender": "unknown"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "male",
+    "c02": "female",
+    "c03": "unknown"
+   },
+   "narrator_voice_id": "a",
+   "assignments": {
+    "c01": "b",
+    "c02": "c",
+    "c03": "b"
+   }
+  },
+  {
+   "id": "no-voice-of-the-gender-takes-the-pool-in-turn",
+   "voices": [
+    {
+     "voice_id": "f1",
+     "gender": "female"
+    },
+    {
+     "voice_id": "f2",
+     "gender": "female"
+    },
+    {
+     "voice_id": "f3",
+     "gender": "female"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "female",
+    "c02": "male",
+    "c03": "male"
+   },
+   "narrator_voice_id": "f1",
+   "assignments": {
+    "c01": "f2",
+    "c02": "f2",
+    "c03": "f3"
+   }
+  },
+  {
+   "id": "the-storyteller-voice-is-the-only-one-of-the-gender",
+   "voices": [
+    {
+     "voice_id": "f1",
+     "gender": "female"
+    },
+    {
+     "voice_id": "f2",
+     "gender": "female"
+    },
+    {
+     "voice_id": "m1",
+     "gender": "male"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "male",
+    "c02": "female",
+    "c03": "unknown"
+   },
+   "narrator_voice_id": "m1",
+   "assignments": {
+    "c01": "m1",
+    "c02": "f1",
+    "c03": "f1"
+   }
+  },
+  {
+   "id": "one-voice-reads-everyone",
+   "voices": [
+    {
+     "voice_id": "only",
+     "gender": "female"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "male",
+    "c02": "female"
+   },
+   "narrator_voice_id": "only",
+   "assignments": {
+    "c01": "only",
+    "c02": "only"
+   }
+  },
+  {
+   "id": "voices-of-another-engine-are-never-chosen",
+   "voices": [
+    {
+     "voice_id": "f1",
+     "gender": "female"
+    },
+    {
+     "voice_id": "m1",
+     "gender": "male"
+    },
+    {
+     "voice_id": "other-m",
+     "gender": "male",
+     "engine_id": "other"
+    },
+    {
+     "voice_id": "m2",
+     "gender": "male"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {
+    "c01": "male",
+    "c02": "male",
+    "c03": "unknown"
+   },
+   "narrator_voice_id": "m1",
+   "assignments": {
+    "c01": "m2",
+    "c02": "m2",
+    "c03": "f1"
+   }
+  },
+  {
+   "id": "the-storyteller-is-never-from-another-engine",
+   "voices": [
+    {
+     "voice_id": "f1",
+     "gender": "female"
+    },
+    {
+     "voice_id": "other-m",
+     "gender": "male",
+     "engine_id": "other"
+    }
+   ],
+   "storyteller_gender": "male",
+   "candidates": {},
+   "narrator_voice_id": "f1",
+   "assignments": {}
+  }
+ ]
+}
