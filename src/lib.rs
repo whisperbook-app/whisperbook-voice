@@ -35,7 +35,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// line (`fix/main-verify-memory-1.2.0`, on `main`). 1.4.0 keeps a sentence's pause after a
 /// Supertonic take whose text ends a sentence; a book pinned 1.3.0 runs as 1.4.0 too, so its
 /// next takes carry the pause.
-pub const PRIOR_VERSIONS: [&str; 4] = ["1.1.0", "1.1.1", "1.1.2", "1.3.0"];
+pub const PRIOR_VERSIONS: [&str; 5] = ["1.1.0", "1.1.1", "1.1.2", "1.3.0", "1.4.0"];
 pub const LEGACY_VERSION: &str = "0.1.0";
 pub const TYPOGRAPHY_VERSION: &str = "1.0.0";
 /// Release the bounded warm neural engine when the host worker becomes idle.
@@ -670,6 +670,7 @@ pub fn describe() -> Value {
   if id=="voice.prepare" || id=="voice.timing"{let mut p=profile("android-system-tts-v1");p["settings"]=json!({"platform_voice_fingerprint":"host must supply installed voice fingerprint","system_engine_version":"host must supply installed engine version"});profiles.push(p);}
   let prior=profiles.iter().flat_map(|p|[LEGACY_VERSION,TYPOGRAPHY_VERSION].map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p["settings"].as_object_mut().unwrap().remove("text_normalization");p})).collect::<Vec<_>>();profiles.extend(prior);
   let mut french=profile(piper::PROFILE);french["model_assets"]=json!(piper::assets());french["settings"]=json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":piper::RESAMPLER,"text_normalization":reading::PROFILE});profiles.push(french);
+  let v2=profiles.iter().filter(|p|p["adapter_version"]==VERSION&&p["settings"]["text_normalization"]==reading::PROFILE).map(|p|{let mut p=p.clone();p["settings"]["text_normalization"]=json!(reading::PROFILE_V2);p}).collect::<Vec<_>>();profiles.extend(v2);
   let fixed=profiles.iter().filter(|p|p["adapter_version"]==VERSION).flat_map(|p|PRIOR_VERSIONS.map(|version|{let mut p=p.clone();p["adapter_version"]=json!(version);p})).collect::<Vec<_>>();profiles.extend(fixed);
   json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(schema).collect::<Vec<_>>(),"output_schema_versions":outputs.into_iter().map(schema).collect::<Vec<_>>(),"features":["diagnostic.audio"],"languages":["en","fr"],"media_types":["application/json","audio/wav","audio/pcm"],"profiles":profiles})
  }).collect::<Vec<_>>();
@@ -725,7 +726,7 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
         .settings
         .as_object()
         .ok_or_else(|| err("invalid_request", "settings must be object"))?;
-    reading_enabled(p)?;
+    reading_policy(p)?;
     let neural = [supertonic::PROFILE, piper::PROFILE].contains(&p.profile_id.as_str());
     if p.profile_id == supertonic::PROFILE {
         supertonic::options(p)?;
@@ -790,11 +791,17 @@ fn settings(p: &ExecutionProfile) -> Result<(u32, u32, String, String)> {
 fn current(adapter_version: &str) -> bool {
     adapter_version == VERSION || PRIOR_VERSIONS.contains(&adapter_version)
 }
-fn reading_enabled(p: &ExecutionProfile) -> Result<bool> {
+/// The reading policy a profile names, if any: one of [`reading::POLICIES`].
+fn reading_policy(p: &ExecutionProfile) -> Result<Option<&'static str>> {
     match p.settings.get("text_normalization") {
-        None => Ok(false),
-        Some(value) if current(&p.adapter_version) && value == reading::PROFILE && p.profile_id != "diagnostic-v1" => Ok(true),
-        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0 or later, a speech profile and the explicit enfr-reading-v1 policy")),
+        None => Ok(None),
+        Some(value) if current(&p.adapter_version) && p.profile_id != "diagnostic-v1" => {
+            match reading::POLICIES.iter().find(|policy| value == **policy) {
+                Some(policy) => Ok(Some(policy)),
+                None => Err(err("unsupported_settings", "text_normalization must be enfr-reading-v1 or enfr-reading-v2")),
+            }
+        }
+        Some(_) => Err(err("unsupported_settings", "text_normalization requires adapter 1.1.0 or later, a speech profile and an explicit enfr-reading policy")),
     }
 }
 fn engine(p: &ExecutionProfile) -> Result<&'static str> {
@@ -1300,13 +1307,9 @@ fn prepare(
             ));
         }
     }
-    let (engine_text, segments, realization) = if reading_enabled(profile)? {
-        let normalized = reading::normalize(text, language, start, e)?;
-        (
-            normalized.text,
-            normalized.segments,
-            reading::PROFILE.to_owned(),
-        )
+    let (engine_text, segments, realization) = if let Some(policy) = reading_policy(profile)? {
+        let normalized = reading::normalize_policy(text, language, start, e, policy)?;
+        (normalized.text, normalized.segments, policy.to_owned())
     } else {
         let (text, segments) = normalize_revision(text, e, start, legacy)?;
         (
@@ -2070,9 +2073,14 @@ pub fn execute(
             }
             let diagnostic = req.execution_profile.profile_id == "diagnostic-v1";
             let mut quality = vec![];
-            if ["voice.prepare", "voice.synthesize"].contains(&req.operation_id.as_str())
-                && reading_enabled(&req.execution_profile)?
-            {
+            // Checked for these two operations only, as before.
+            let reading =
+                if ["voice.prepare", "voice.synthesize"].contains(&req.operation_id.as_str()) {
+                    reading_policy(&req.execution_profile)?
+                } else {
+                    None
+                };
+            if let Some(policy) = reading {
                 let render = if req.operation_id == "voice.prepare" {
                     let render = output
                         .iter()
@@ -2088,11 +2096,12 @@ pub fn execute(
                     .find(|u| u["utterance_id"] == render["utterance_id"])
                     .unwrap();
                 quality.extend(
-                    reading::normalize(
+                    reading::normalize_policy(
                         s(utterance, "text")?,
                         s(&render, "language")?,
                         utterance["range"]["start"].as_u64().unwrap() as usize,
                         s(&render, "engine_id")?,
+                        policy,
                     )?
                     .warnings,
                 );

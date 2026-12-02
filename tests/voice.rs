@@ -1523,13 +1523,95 @@ fn actual_piper_reading_profile_roundtrip() {
     .unwrap();
 }
 
+/// enfr-reading-v2 reads French titles in English text ("MM. Debienne" → "Messieurs
+/// Debienne"); v1 stays as it was. The app pins v2 for a new book only when every operation
+/// that lists the book's profile at its adapter version advertises v2 for it
+/// (whisperbook-android VoiceReadingPolicy), so describe advertises it beside v1 at this
+/// release and at the 1.4.0 the app pins today.
+#[test]
+fn reading_v2_reads_french_titles_and_is_advertised_beside_v1() {
+    for operation in describe()["operations"].as_array().unwrap() {
+        let profiles = operation["profiles"].as_array().unwrap();
+        for version in [VERSION, "1.4.0"] {
+            for id in [supertonic::PROFILE, piper::PROFILE] {
+                let named = |policy: &str| {
+                    profiles.iter().any(|p| {
+                        p["profile_id"] == id
+                            && p["adapter_version"] == version
+                            && p["settings"]["text_normalization"] == policy
+                    })
+                };
+                assert!(
+                    named(reading::PROFILE),
+                    "{} {id} {version} v1",
+                    operation["operation_id"]
+                );
+                assert!(
+                    named(reading::PROFILE_V2),
+                    "{} {id} {version} v2",
+                    operation["operation_id"]
+                );
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            profiles.iter().all(|p| seen.insert(p.to_string())),
+            "duplicate profile entries"
+        );
+    }
+    let text = "MM. Debienne and M. de Chagny met Mme Giry.";
+    let prepare = |policy: &str, version: &str| {
+        let mut f = Fixture::new("android-system-tts", text, "en", "offline-en");
+        f.profile.adapter_version = version.into();
+        f.profile.settings = json!({"platform_voice_fingerprint":"fixture/offline","system_engine_version":"1","text_normalization":policy});
+        let (result, events) = f.run(
+            "voice.prepare",
+            json!({"script":f.script,"utterance_id":"u"}),
+        );
+        result.map(|_| {
+            let render = f.get(&output(&events, "render_request"));
+            let map = f.get(&serde_json::from_value(render["realized_text_map"].clone()).unwrap());
+            (
+                render["engine_text"].clone(),
+                map["realization_version"].clone(),
+            )
+        })
+    };
+    for version in [VERSION, "1.4.0"] {
+        assert_eq!(
+            prepare(reading::PROFILE_V2, version).unwrap(),
+            (
+                json!("Messieurs Debienne and Monsieur de Chagny met Madame Giry."),
+                json!(reading::PROFILE_V2)
+            )
+        );
+        assert_eq!(
+            prepare(reading::PROFILE, version).unwrap(),
+            (json!(text), json!(reading::PROFILE))
+        );
+    }
+    for version in [LEGACY_VERSION, TYPOGRAPHY_VERSION] {
+        assert_eq!(
+            prepare(reading::PROFILE_V2, version).unwrap_err().code,
+            "unsupported_settings"
+        );
+    }
+    assert_eq!(
+        prepare("enfr-reading-v9", VERSION).unwrap_err().code,
+        "unsupported_settings"
+    );
+}
+
 /// A book keeps its pinned profile, and every book started with the release labelled 1.1.0
 /// is pinned "1.1.0". Such a profile runs on this release as one pinned to it: the same
 /// preparation, reading normalization, synthesis and timing, and `describe` advertises it
 /// with the same settings. Only the completion provenance names the runtime.
 #[test]
 fn profiles_pinned_to_the_prior_release_run_unchanged() {
-    assert_eq!(PRIOR_VERSIONS, ["1.1.0", "1.1.1", "1.1.2", "1.3.0"]);
+    assert_eq!(
+        PRIOR_VERSIONS,
+        ["1.1.0", "1.1.1", "1.1.2", "1.3.0", "1.4.0"]
+    );
     assert!(!PRIOR_VERSIONS.contains(&VERSION));
     let versions = [
         VERSION,
@@ -1537,6 +1619,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
         PRIOR_VERSIONS[1],
         PRIOR_VERSIONS[2],
         PRIOR_VERSIONS[3],
+        PRIOR_VERSIONS[4],
     ];
     let text = "Mme. Martin a lu 12 400 pages sur www.exemple.fr en 2026.";
     let prepared = versions.map(|version| {
@@ -1559,6 +1642,7 @@ fn profiles_pinned_to_the_prior_release_run_unchanged() {
     assert_eq!(prepared[0], prepared[2]);
     assert_eq!(prepared[0], prepared[3]);
     assert_eq!(prepared[0], prepared[4]);
+    assert_eq!(prepared[0], prepared[5]);
     assert_eq!(prepared[0].1, reading::PROFILE);
     let timed = versions.map(|version| {
         let mut f = Fixture::new("diagnostic", "Visit www.example.org.", "en", "tone");

@@ -943,3 +943,19 @@ chunk, export/pause parity, timing, verified archive staging and reuse
 after idle release. Supplying the existing `VOICE_NEURAL_*` environment also
 keeps a Supertonic model loaded while both French voices run. These are host
 model checks; they do not establish app end-to-end behavior or intelligibility.
+
+## 2026-12-02: 1.5.0, French titles in English text (`enfr-reading-v2`)
+
+The owner heard Supertonic spell "MM." and "M." as letters in a blind listening test of *The Phantom of the Opera*, chapter 1 (rune-whisperbook `docs/research/2026-12-02-elevenreader-listening-test.md`, finding 4). Voice's English reading left French titles as written. Through sherpa-onnx 2.0.1, Whisper heard "MM. Debienne" as "M.M., Debbie Yen" and "M. Faure" as "M4". With v2 it hears "messieurs" and "monsieur".
+
+- **The rule.** `enfr-reading-v2` is v1 plus this rule, for English text only:
+  - a French title before a name is read as the French word: MM. → Messieurs, M. → Monsieur, Mme → Madame, Mmes → Mesdames, Mlle → Mademoiselle, Mlles → Mesdemoiselles;
+  - the name is a capitalised word of two letters or more, after an optional particle (de, du, des, d', la, le);
+  - an initial stays as written: the "M." of "J. M. Barrie", "M. X", "M.A.". So does a title with no name after it.
+- **v1 and French are unchanged.** v1 output stays byte-for-byte as before. French text reads the same under both policies.
+- **Why a new policy rather than a v1 change.** The policy is recorded as each realised text's `realization_version`, so changing v1 would make one name mean two readings.
+- **The name.** An unshipped v2 with dialogue dashes is kept in the tag `archive/voice-reading-v2`. No app build bundled it, so no book is pinned to it.
+- **How the app picks it up.** `describe` now lists a v2 entry beside each v1 entry of `supertonic3-v1` and `piper-fr-v1`, at this release and at every prior version. whisperbook-android's `VoiceReadingPolicy` pins v2 for a new book when every operation that lists the book's profile at its adapter version advertises v2. A book that already exists keeps its policy.
+- **1.4.0 joins `PRIOR_VERSIONS`.** Books pinned 1.4.0, the app's pin, run unchanged.
+
+Tests: 89 passed, 7 ignored. That is 4 new unit tests (titles read, initials kept, v1 and French unchanged, contiguous maps) and 1 new integration test (describe advertises v2 as the app reads it; prepare reads the titles under v2 and not v1, and refuses v2 at the legacy versions and an unknown policy). `cargo fmt --check` is clean. `cargo clippy --all-targets -- -D warnings` reports the same two errors as main before this change, `trim_silence` unused and a manual `unwrap_or` in `suggest`, and none new.

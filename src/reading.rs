@@ -3,6 +3,12 @@
 use super::*;
 
 pub const PROFILE: &str = "enfr-reading-v1";
+/// v1 plus French titles read in English text ("MM. Debienne" → "Messieurs Debienne").
+/// v1 output stays byte-for-byte unchanged, and French text reads as under v1.
+/// (An unshipped v2 with dialogue dashes is kept as the tag `archive/voice-reading-v2`.)
+pub const PROFILE_V2: &str = "enfr-reading-v2";
+/// Every accepted `text_normalization` value. `describe` and request validation read it.
+pub const POLICIES: [&str; 2] = [PROFILE, PROFILE_V2];
 pub struct Realization {
     pub text: String,
     pub segments: Vec<Value>,
@@ -253,6 +259,51 @@ fn abbreviation(word: &str, french: bool, dot: bool) -> Option<&'static str> {
         _ => None,
     }
 }
+/// v2, English text only: a French title before a name, read as the French word, as an
+/// English reader of a translated French novel would ("MM. Debienne", "M. de Chagny",
+/// "Mme Giry"). `word` ends at `word_end`; `dot` says a full stop follows it. An initial
+/// ("J. M. Barrie", "M. X", "M.A.") or a title with no name after it stays as written.
+fn french_title(
+    text: &str,
+    pos: usize,
+    word_end: usize,
+    word: &str,
+    dot: bool,
+) -> Option<&'static str> {
+    let spoken = match (word, dot) {
+        ("MM", true) => "Messieurs",
+        ("M", true) => "Monsieur",
+        ("Mme", _) => "Madame",
+        ("Mmes", _) => "Mesdames",
+        ("Mlle", _) => "Mademoiselle",
+        ("Mlles", _) => "Mesdemoiselles",
+        _ => return None,
+    };
+    // An initial after another initial: the "M." of "J. M. Barrie".
+    let mut before = text[..pos].trim_end().chars().rev();
+    if before.next() == Some('.')
+        && before.next().is_some_and(char::is_uppercase)
+        && before.next().is_none_or(|c| !c.is_alphabetic())
+    {
+        return None;
+    }
+    // A space, then the name: a capitalised word of two letters or more, after an optional
+    // particle ("de Chagny", "d'Artois").
+    let after = &text[word_end + usize::from(dot)..];
+    let rest = after.trim_start_matches([' ', '\u{a0}', '\u{202f}']);
+    if rest.len() == after.len() || !rest.starts_with(char::is_alphabetic) {
+        return None;
+    }
+    let mut words = rest
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty());
+    let mut name = words.next()?;
+    if matches!(name, "de" | "du" | "des" | "d" | "la" | "le") {
+        name = words.next()?;
+    }
+    let mut letters = name.chars();
+    (letters.next().is_some_and(char::is_uppercase) && letters.next().is_some()).then_some(spoken)
+}
 fn core_end(text: &str, start: usize) -> usize {
     text[start..]
         .char_indices()
@@ -392,7 +443,25 @@ impl Realization {
         self.warnings.push(json!({"code":code,"severity":"warning","message":format!("Ambiguous reading token preserved verbatim at UTF-8 reading range {}..{}; an explicit pronunciation or text correction is needed to disambiguate it.",base+start,base+end)}));
     }
 }
+/// Realizes `text` under v1 ([`PROFILE`]).
 pub fn normalize(text: &str, language: &str, base: usize, engine: &str) -> Result<Realization> {
+    normalize_policy(text, language, base, engine, PROFILE)
+}
+/// Realizes `text` under the named reading policy, one of [`POLICIES`].
+pub fn normalize_policy(
+    text: &str,
+    language: &str,
+    base: usize,
+    engine: &str,
+    policy: &str,
+) -> Result<Realization> {
+    if !POLICIES.contains(&policy) {
+        return Err(err(
+            "unsupported_settings",
+            "Unknown text_normalization policy",
+        ));
+    }
+    let titles = policy == PROFILE_V2;
     base.checked_add(text.len()).ok_or_else(|| {
         err(
             "invalid_range",
@@ -448,7 +517,13 @@ pub fn normalize(text: &str, language: &str, base: usize, engine: &str) -> Resul
                 .unwrap();
             let word = &text[pos..word_end];
             let dot = text[word_end..].starts_with('.');
-            if let Some(spoken) = abbreviation(word, french, dot)
+            let title = if titles && !french {
+                french_title(text, pos, word_end, word, dot)
+            } else {
+                None
+            };
+            if let Some(spoken) = title
+                .or_else(|| abbreviation(word, french, dot))
                 .filter(|_| !text[word_end..].starts_with(|c: char| c.is_ascii_digit() || c == '_'))
             {
                 let end = word_end + usize::from(dot);
@@ -596,6 +671,115 @@ mod tests {
         assert_eq!(r.warnings.len(), 2);
         assert_eq!(realize("12\n400", "fr").text, "douze quatre cents");
         assert_eq!(realize("En 2026 .", "fr").text, "En deux mille vingt-six .");
+    }
+    fn realize_v2(text: &str, language: &str) -> Realization {
+        normalize_policy(text, language, 9, "supertonic3", PROFILE_V2).unwrap()
+    }
+    #[test]
+    fn v2_reads_french_titles_before_a_name_in_english() {
+        // Heard by the owner in a blind test (2026-12-02): Supertonic spelled "MM." out.
+        for (source, want) in [
+            (
+                "It was the evening on which MM. Debienne and Poligny retired.",
+                "It was the evening on which Messieurs Debienne and Poligny retired.",
+            ),
+            (
+                "The little old man was M. Faure himself.",
+                "The little old man was Monsieur Faure himself.",
+            ),
+            (
+                "the death of M. de Chagny",
+                "the death of Monsieur de Chagny",
+            ),
+            (
+                "a letter from M. d'Artois",
+                "a letter from Monsieur d'Artois",
+            ),
+            ("the worthy Mme. Giry", "the worthy Madame Giry"),
+            ("Mme Carvalho sang", "Madame Carvalho sang"),
+            ("Mlle. Krauss had sung", "Mademoiselle Krauss had sung"),
+            ("Mmes. Giry and Valerius", "Mesdames Giry and Valerius"),
+            (
+                "Mlles Sorelli and Jammes",
+                "Mesdemoiselles Sorelli and Jammes",
+            ),
+            // The typography pass already turns a no-break space into a space.
+            ("M.\u{a0}Faure", "Monsieur Faure"),
+        ] {
+            let r = realize_v2(source, "en");
+            assert_eq!(r.text, want, "{source}");
+            assert!(r.warnings.is_empty(), "{source}");
+        }
+    }
+    #[test]
+    fn v2_leaves_initials_and_titles_without_a_name_as_written() {
+        for source in [
+            "J. M. Barrie wrote it.",
+            "Barrie, J. M.",
+            "M. X was there.",
+            "an M.A. in music",
+            "the year MM",
+            "MM. and so on",
+            "Room M.",
+            "M. 12",
+            "Mme",
+        ] {
+            assert_eq!(
+                realize_v2(source, "en").text,
+                realize(source, "en").text,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            realize_v2("Mr. Bond met Dr. Jones.", "en").text,
+            "Mister Bond met Doctor Jones."
+        );
+    }
+    #[test]
+    fn v1_and_french_text_read_as_before() {
+        assert_eq!(
+            realize("MM. Debienne and M. Faure", "en").text,
+            "MM. Debienne and M. Faure"
+        );
+        for source in [
+            "Mme. Martin et M. Dupont : 12 400 en 2026.",
+            "MM. Debienne et Poligny",
+            "« Mme. Martin : 12\u{202f}400,50 % en 2026. »",
+        ] {
+            let (v1, v2) = (realize(source, "fr"), realize_v2(source, "fr"));
+            assert_eq!(v2.text, v1.text, "{source}");
+            assert_eq!(v2.segments, v1.segments, "{source}");
+            assert_eq!(v2.warnings, v1.warnings, "{source}");
+        }
+    }
+    #[test]
+    fn v2_title_expansions_keep_contiguous_maps() {
+        let source = "MM. Debienne and Mme Giry met M. de Chagny.";
+        let r = realize_v2(source, "en");
+        assert_eq!(
+            r.text,
+            "Messieurs Debienne and Madame Giry met Monsieur de Chagny."
+        );
+        let (mut reading_end, mut engine_end) = (9, 0);
+        for segment in &r.segments {
+            let start = segment["reading_range"]["start"].as_u64().unwrap() as usize;
+            let es = segment["engine_range"]["start"].as_u64().unwrap() as usize;
+            assert_eq!((start, es), (reading_end, engine_end));
+            reading_end = segment["reading_range"]["end"].as_u64().unwrap() as usize;
+            engine_end = segment["engine_range"]["end"].as_u64().unwrap() as usize;
+        }
+        assert_eq!((reading_end, engine_end), (9 + source.len(), r.text.len()));
+        let title = r
+            .segments
+            .iter()
+            .find(|s| s["reading_range"]["start"] == 9)
+            .unwrap();
+        assert_eq!(title["reading_range"]["end"], 9 + "MM.".len());
+        let (es, ee) = (
+            title["engine_range"]["start"].as_u64().unwrap() as usize,
+            title["engine_range"]["end"].as_u64().unwrap() as usize,
+        );
+        assert_eq!(&r.text[es..ee], "Messieurs");
     }
     #[test]
     fn expansions_have_contiguous_many_to_many_utf8_maps_without_digit_alignment() {
