@@ -149,14 +149,40 @@ fn config(store: &Store) -> Result<Config> {
             .and_then(|s| s.to_str())
             .ok_or_else(|| err("invalid_profile", "Invalid runtime basename"))?;
         if !file.path.is_absolute()
-            || !names.insert(name)
-            || file_digest(&file.path)? != file.sha256
+            || !names.insert(name.to_owned())
+            || file.sha256.len() != 64
+            || !file
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
+            return Err(err(
+                "invalid_profile",
+                "Runtime files must be distinct absolute files with exact 64-hex digests",
+            ));
+        }
+        let actual = file_digest(&file.path).map_err(|e| {
+            if e.code == "invalid_artifact" {
+                err(
+                    "invalid_profile",
+                    "Runtime symlink or non-regular file rejected",
+                )
+            } else {
+                e
+            }
+        })?;
+        if actual != file.sha256 {
             return Err(err(
                 "profile_drift",
                 "Piper runtime bytes or file identities changed",
             ));
         }
+    }
+    if !names.iter().any(|n| n.starts_with("libonnxruntime.")) {
+        return Err(err(
+            "invalid_profile",
+            "ONNX Runtime dependency must be explicitly pinned",
+        ));
     }
     Ok(config)
 }
@@ -631,15 +657,21 @@ unsafe extern "C" fn progress(
     _fraction: f32,
     arg: *mut c_void,
 ) -> i32 {
-    let state = &mut *(arg as *mut Progress<'_>);
-    state.frames = state.frames.saturating_add(n.max(0) as usize);
-    match state.check() {
-        Ok(()) => 1,
-        Err(e) => {
-            state.failure = Some(e);
-            0
-        }
+    if arg.is_null() {
+        return 0;
     }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = &mut *(arg as *mut Progress<'_>);
+        state.frames = state.frames.saturating_add(n.max(0) as usize);
+        match state.check() {
+            Ok(()) => 1,
+            Err(e) => {
+                state.failure = Some(e);
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
 }
 fn convert(samples: &[f32], rate: u32, max_frames: usize) -> Result<Vec<i16>> {
     if samples.iter().any(|x| !x.is_finite()) {

@@ -287,15 +287,21 @@ unsafe extern "C" fn progress(
     _fraction: f32,
     arg: *mut c_void,
 ) -> i32 {
-    let state = &mut *(arg as *mut Progress<'_>);
-    state.frames = state.frames.saturating_add(n.max(0) as usize);
-    match state.check() {
-        Ok(()) => 1,
-        Err(e) => {
-            state.failure = Some(e);
-            0
-        }
+    if arg.is_null() {
+        return 0;
     }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = &mut *(arg as *mut Progress<'_>);
+        state.frames = state.frames.saturating_add(n.max(0) as usize);
+        match state.check() {
+            Ok(()) => 1,
+            Err(e) => {
+                state.failure = Some(e);
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
 }
 fn cstring(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| {

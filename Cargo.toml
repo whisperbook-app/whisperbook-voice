@@ -26,5 +26,5 @@ cc = "1"
 
 [dev-dependencies]
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

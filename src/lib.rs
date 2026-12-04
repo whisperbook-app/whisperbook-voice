@@ -228,7 +228,9 @@ impl Store {
         let known = verified::known(&self.root, r);
         let unchanged = |path: &Path| known.is_some() && verified::file_fingerprint(path) == known;
         let before = unchanged(&path);
-        let b = fs::read(&path).map_err(io)?;
+        let mut file = open_nofollow(&path)?;
+        let mut b = Vec::new();
+        file.read_to_end(&mut b).map_err(io)?;
         if before && b.len() as u64 == r.byte_length && unchanged(&path) {
             return Ok((b, true));
         }
@@ -839,6 +841,37 @@ fn fingerprint(metadata: &fs::Metadata) -> [u64; 7] {
 }
 #[cfg(unix)]
 const FILE_DIGESTS: usize = 4096;
+fn open_nofollow(path: &Path) -> Result<fs::File> {
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(path)
+            .map_err(io)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(err("invalid_artifact", "Symlink object rejected"));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return err("invalid_artifact", "Symlink object rejected");
+        }
+        io(e)
+    })?;
+    if !file.metadata().map_err(io)?.file_type().is_file() {
+        return Err(err("invalid_artifact", "Object must be a regular file"));
+    }
+    Ok(file)
+}
+
 /// Bounded process-local verification cache. A grant is checked separately on
 /// every call; inode/size/mtime/ctime drift triggers a fresh streaming hash.
 /// When it is full the oldest paths leave first: each passage adds a few new files, and
@@ -848,8 +881,9 @@ fn file_digest(path: &Path) -> Result<String> {
     // `verified::SETTLED`).
     #[cfg(unix)]
     let now = verified::now();
+    let mut file = open_nofollow(path)?;
     #[cfg(unix)]
-    let before = fingerprint(&fs::metadata(path).map_err(io)?);
+    let before = fingerprint(&file.metadata().map_err(io)?);
     #[cfg(unix)]
     type HashCache = (
         HashMap<PathBuf, ([u64; 7], String)>,
@@ -871,7 +905,6 @@ fn file_digest(path: &Path) -> Result<String> {
     }
     #[cfg(test)]
     verified::note(path, "hashed");
-    let mut file = fs::File::open(path).map_err(io)?;
     let mut buffer = [0u8; 65536];
     let mut hasher = Sha256::new();
     loop {
@@ -1584,7 +1617,7 @@ fn synth_pcm(
                 .iter()
                 .map(|v| {
                     let r = reference(v)?;
-                    store.read(&r)?;
+                    store.verify(&r)?;
                     Ok(json!({"sha256":r.sha256,"path":store.root.join("objects").join(&r.sha256)}))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2177,35 +2210,37 @@ pub unsafe extern "C" fn wb_voice_call(
     store_path: *const std::ffi::c_char,
     invocation_json: *const std::ffi::c_char,
 ) -> *mut std::ffi::c_char {
+    const PANIC_FALLBACK: &std::ffi::CStr = c"{\"execution_id\":\"invalid-execution\",\"attempt_id\":\"invalid-attempt\",\"sequence\":0,\"type\":\"failed\",\"error\":{\"code\":\"unavailable\",\"message\":\"processor panic\",\"retryable\":false}}\n";
+    const NUL_FALLBACK: &std::ffi::CStr = c"{\"execution_id\":\"invalid-execution\",\"attempt_id\":\"invalid-attempt\",\"sequence\":0,\"type\":\"failed\",\"error\":{\"code\":\"unavailable\",\"message\":\"output contains interior NUL\",\"retryable\":false}}\n";
     let result = std::panic::catch_unwind(|| {
-        if store_path.is_null() || invocation_json.is_null() {
-            return Err("null input".to_string());
-        }
-        let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let mut output = String::new();
-        let _ = execute_json(text, path, Limits::default(), |v| {
-            output.push_str(&v.to_string());
-            output.push('\n');
-        });
-        Ok(output)
+        let output = if store_path.is_null() || invocation_json.is_null() {
+            format!(
+                "{}\n",
+                json!({"execution_id":"invalid-execution","attempt_id":"invalid-attempt","sequence":0,"type":"failed","error":{"code":"invalid_input","message":"null input","retryable":false}})
+            )
+        } else {
+            let path = unsafe { std::ffi::CStr::from_ptr(store_path) }.to_str();
+            let text = unsafe { std::ffi::CStr::from_ptr(invocation_json) }.to_str();
+            match (path, text) {
+                (Ok(path), Ok(text)) => {
+                    let mut out = String::new();
+                    let _ = execute_json(text, path, Limits::default(), |v| {
+                        out.push_str(&v.to_string());
+                        out.push('\n');
+                    });
+                    out
+                }
+                (Err(e), _) | (_, Err(e)) => format!(
+                    "{}\n",
+                    json!({"execution_id":"invalid-execution","attempt_id":"invalid-attempt","sequence":0,"type":"failed","error":{"code":"invalid_input","message":e.to_string(),"retryable":false}})
+                ),
+            }
+        };
+        std::ffi::CString::new(output).unwrap_or_else(|_| NUL_FALLBACK.to_owned())
     });
-    let output = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(message)) => format!(
-            "{}\n",
-            json!({"execution_id":"invalid-execution","attempt_id":"invalid-attempt","sequence":0,"type":"failed","error":{"code":"invalid_input","message":message,"retryable":false}})
-        ),
-        Err(_) => format!(
-            "{}\n",
-            json!({"execution_id":"invalid-execution","attempt_id":"invalid-attempt","sequence":0,"type":"failed","error":{"code":"unavailable","message":"processor panic","retryable":false}})
-        ),
-    };
-    std::ffi::CString::new(output).unwrap().into_raw()
+    result
+        .unwrap_or_else(|_| PANIC_FALLBACK.to_owned())
+        .into_raw()
 }
 /// # Safety
 /// ptr must be null or a live pointer returned by wb_voice_call, released exactly once.
