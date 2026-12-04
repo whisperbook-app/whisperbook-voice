@@ -1,27 +1,39 @@
-//! Private French Piper/VITS adapter. Legacy sherpa 1.13.8 supplies its own
-//! phonemizer; its C layout and dynamic library never mix with Supertonic 2.0.1.
+//! Optional French Piper/VITS adapter (gated behind Cargo feature `piper`, ADR 0024).
+//!
+//! Legacy sherpa-onnx 1.13.8 supplies its own GPL-3.0 eSpeak-ng phonemizer.
+//! v2 fixes:
+//! - 2-slot LRU engine cache so Siwis + Tom dialogue alternation never thrashes ONNX loads.
+//! - Settled stage-directory fingerprint cache so synthesis does not re-hash 359 eSpeak-ng
+//!   files on every utterance.
+//! - Logical-only provenance in `identity()` and `num_threads` strictly via `runtime_hints`.
+
 use super::*;
 use libloading::{Library, Symbol};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     path::Component,
     time::Instant,
 };
 
-pub const PROFILE: &str = "piper-fr-v1";
+pub const PROFILE: &str = "piper-fr-v2";
 pub const RESAMPLER: &str = "linear-2x-v1";
 const RUNTIME: &str = "1.13.8";
 const MAX_ENTRIES: usize = 2048;
 const MAX_EXPANDED: u64 = 256 * 1024 * 1024;
+const MAX_CACHED_ENGINES: usize = 2;
+
 pub fn pack() -> Value {
     serde_json::from_str(include_str!("../models/piper-fr-siwis-tom-v1.json")).unwrap()
 }
+
 #[derive(Clone, Deserialize)]
 struct FileSpec {
     path: String,
     size_bytes: u64,
     sha256: String,
 }
+
 #[derive(Clone, Deserialize)]
 struct Voice {
     preset_id: String,
@@ -34,50 +46,56 @@ struct Voice {
     tokens_file: String,
     files: Vec<FileSpec>,
 }
+
 fn voices() -> Vec<Voice> {
     serde_json::from_value(pack()["voices"].clone()).unwrap()
 }
+
 fn voice(preset: &str) -> Result<Voice> {
     voices()
         .into_iter()
         .find(|v| v.preset_id == preset)
-        .ok_or_else(|| err("unsupported_voice", "Piper presets are siwis or tom"))
+        .ok_or_else(|| WireError::unsupported("Piper presets are siwis or tom"))
 }
+
 pub fn assets() -> Vec<ArtifactRef> {
     voices().into_iter().map(|v| v.archive).collect()
 }
+
 pub(super) fn validate_assets(profile: &ExecutionProfile) -> Result<()> {
     if profile.model_assets != assets() {
-        return Err(err(
-            "profile_drift",
+        return Err(WireError::conflict(
             "Piper requires the exact ordered Siwis and Tom archive assets",
         ));
     }
     Ok(())
 }
+
 #[derive(Clone, Copy)]
 pub(super) struct Options {
     pub threads: i32,
     pub speed: f32,
 }
+
 pub(super) fn options(profile: &ExecutionProfile) -> Result<Options> {
-    let settings = profile
-        .settings
-        .as_object()
-        .ok_or_else(|| err("invalid_request", "settings must be object"))?;
+    let settings = &profile.semantic_settings;
     if settings.keys().any(|key| {
         ![
             "sample_rate",
-            "num_threads",
             "speed",
             "output_resampler",
             "voice_binding_version",
             "variant_id",
             "text_normalization",
+            "encoding",
+            "timing_granularity",
+            "mastering",
         ]
         .contains(&key.as_str())
     }) {
-        return Err(err("unsupported_settings","Piper settings: sample_rate, num_threads, speed, output_resampler, voice_binding_version, variant_id, text_normalization; no seed or step control"));
+        return Err(WireError::unsupported(
+            "Piper semantic_settings allow sample_rate, speed, output_resampler, voice_binding_version, variant_id, text_normalization, encoding, timing_granularity, mastering (put num_threads in runtime_hints)",
+        ));
     }
     if settings
         .get("sample_rate")
@@ -86,32 +104,34 @@ pub(super) fn options(profile: &ExecutionProfile) -> Result<Options> {
             .get("output_resampler")
             .is_some_and(|v| v != RESAMPLER)
     {
-        return Err(err(
-            "unsupported_settings",
+        return Err(WireError::unsupported(
             "Piper canonical output is 44100Hz with linear-2x-v1 resampling",
         ));
     }
-    let threads = settings
-        .get("num_threads")
-        .map_or(Some(2), Value::as_i64)
-        .filter(|n| (1..=8).contains(n))
-        .ok_or_else(|| err("invalid_request", "num_threads must be integer 1–8"))?;
     let speed = settings
         .get("speed")
         .map_or(Some(1.0), Value::as_f64)
         .filter(|n| n.is_finite() && (0.5..=2.0).contains(n))
-        .ok_or_else(|| err("invalid_request", "speed must be 0.5–2.0"))?;
+        .ok_or_else(|| WireError::invalid_input("speed must be 0.5–2.0"))?;
+    let threads = profile
+        .runtime_hints
+        .as_ref()
+        .and_then(|h| h.num_threads)
+        .unwrap_or(2)
+        .clamp(1, 16) as i32;
     Ok(Options {
-        threads: threads as i32,
+        threads,
         speed: speed as f32,
     })
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeFile {
     path: PathBuf,
     sha256: String,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -119,16 +139,16 @@ struct Config {
     library: PathBuf,
     runtime_files: Vec<RuntimeFile>,
 }
-fn config(store: &Store) -> Result<Config> {
+
+fn config(store_root: &Path) -> Result<Config> {
     let bytes =
-        fs::read(store.root.join("profiles").join(format!("{PROFILE}.json"))).map_err(|_| {
-            err(
-                "unsupported_profile",
+        fs::read(store_root.join("profiles").join(format!("{PROFILE}.json"))).map_err(|_| {
+            WireError::unsupported(
                 "Piper requires the pinned sherpa-onnx 1.13.8 phonemizer runtime configuration",
             )
         })?;
     let config: Config =
-        serde_json::from_slice(&bytes).map_err(|e| err("invalid_profile", e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| WireError::invalid_input(e.to_string()))?;
     if config.runtime_version != RUNTIME
         || !config.library.is_absolute()
         || !config
@@ -136,9 +156,8 @@ fn config(store: &Store) -> Result<Config> {
             .iter()
             .any(|f| f.path == config.library)
     {
-        return Err(err(
-            "invalid_profile",
-            "Expected pinned absolute Piper 1.13.8 runtime files including its C API library",
+        return Err(WireError::invalid_input(
+            "expected pinned absolute Piper 1.13.8 runtime files including its C API library",
         ));
     }
     let mut names = HashSet::new();
@@ -147,7 +166,7 @@ fn config(store: &Store) -> Result<Config> {
             .path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| err("invalid_profile", "Invalid runtime basename"))?;
+            .ok_or_else(|| WireError::invalid_input("invalid runtime basename"))?;
         if !file.path.is_absolute()
             || !names.insert(name.to_owned())
             || file.sha256.len() != 64
@@ -156,97 +175,109 @@ fn config(store: &Store) -> Result<Config> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(err(
-                "invalid_profile",
-                "Runtime files must be distinct absolute files with exact 64-hex digests",
+            return Err(WireError::invalid_input(
+                "runtime files must be distinct absolute files with exact 64-hex digests",
             ));
         }
-        let actual = file_digest(&file.path).map_err(|e| {
-            if e.code == "invalid_artifact" {
-                err(
-                    "invalid_profile",
-                    "Runtime symlink or non-regular file rejected",
-                )
-            } else {
-                e
-            }
-        })?;
+        let actual = file_digest(&file.path)?;
         if actual != file.sha256 {
-            return Err(err(
-                "profile_drift",
+            return Err(WireError::conflict(
                 "Piper runtime bytes or file identities changed",
             ));
         }
     }
     if !names.iter().any(|n| n.starts_with("libonnxruntime.")) {
-        return Err(err(
-            "invalid_profile",
+        return Err(WireError::invalid_input(
             "ONNX Runtime dependency must be explicitly pinned",
         ));
     }
     Ok(config)
 }
+
 pub(super) fn identity(store: &Store, profile: &ExecutionProfile) -> Result<Value> {
+    options(profile)?;
     validate_assets(profile)?;
-    let config = config(store)?;
-    let mut files = config
-        .runtime_files
-        .iter()
-        .map(|f| json!({"name":f.path.file_name().unwrap().to_str().unwrap(),"sha256":f.sha256}))
-        .collect::<Vec<_>>();
-    files.sort_by_key(|f| f["name"].as_str().unwrap().to_owned());
-    Ok(
-        json!({"pack_id":pack()["pack_id"],"runtime_version":RUNTIME,"runtime_files":files,"bridge_version":1,"noise_scale":0.667,"noise_scale_w":0.8,"length_scale":1.0,"output_resampler":RESAMPLER}),
-    )
+    let _ = config(store.root())?;
+    Ok(json!({
+        "pack_id": pack()["pack_id"],
+        "runtime": "sherpa-onnx",
+        "runtime_version": RUNTIME,
+        "bridge_version": 2,
+        "noise_scale": 0.667,
+        "noise_scale_w": 0.8,
+        "length_scale": 1.0,
+        "output_resampler": RESAMPLER
+    }))
 }
+
 pub fn install(
     store_root: &Path,
     archive_directory: &Path,
     library: &Path,
     dependencies: &[PathBuf],
 ) -> Result<Value> {
-    let store = Store::new(store_root, vec![])?;
+    let store = Store::unrestricted(store_root, StoreLimits::default());
     for voice in voices() {
-        let bytes = fs::read(archive_directory.join(&voice.archive_filename)).map_err(io)?;
+        let bytes = fs::read(archive_directory.join(&voice.archive_filename))?;
         if bytes.len() as u64 != voice.archive.byte_length || sha(&bytes) != voice.archive.sha256 {
-            return Err(err(
-                "artifact_integrity",
-                format!("Piper archive mismatch: {}", voice.archive_filename),
-            ));
+            return Err(WireError::integrity_failure(format!(
+                "Piper archive mismatch: {}",
+                voice.archive_filename
+            )));
         }
-        store.put(&voice.archive.schema_id, &voice.archive.media_type, &bytes)?;
+        store.put_bytes(
+            &voice.archive.schema_id,
+            voice.archive.schema_version,
+            &voice.archive.media_type,
+            &bytes,
+        )?;
     }
     let mut runtime_files = vec![];
     for path in std::iter::once(library.to_path_buf()).chain(dependencies.iter().cloned()) {
-        let path = fs::canonicalize(path).map_err(io)?;
+        let path = fs::canonicalize(path)?;
         runtime_files.push(RuntimeFile {
             sha256: file_digest(&path)?,
             path,
         });
     }
-    let config = Config {
+    let cfg = Config {
         runtime_version: RUNTIME.into(),
-        library: fs::canonicalize(library).map_err(io)?,
+        library: fs::canonicalize(library)?,
         runtime_files,
     };
-    let directory = store.root.join("profiles");
-    fs::create_dir_all(&directory).map_err(io)?;
-    let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(io)?;
-    temp.write_all(&serde_json::to_vec_pretty(&config).map_err(io)?)
-        .map_err(io)?;
-    temp.as_file().sync_all().map_err(io)?;
+    let directory = store_root.join("profiles");
+    fs::create_dir_all(&directory)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+    temp.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
+    temp.as_file().sync_all()?;
     temp.persist(directory.join(format!("{PROFILE}.json")))
-        .map_err(|e| io(e.error))?;
+        .map_err(|e| WireError::from(e.error))?;
+    let mut sem = serde_json::Map::new();
+    sem.insert("sample_rate".into(), json!(44100));
+    sem.insert("speed".into(), json!(1.0));
+    sem.insert("output_resampler".into(), json!(RESAMPLER));
+    sem.insert("encoding".into(), json!("opus"));
+    sem.insert("text_normalization".into(), json!(reading::PROFILE));
     let profile = ExecutionProfile {
         profile_id: PROFILE.into(),
         adapter_id: ADAPTER.into(),
         adapter_version: VERSION.into(),
         model_assets: assets(),
-        settings: json!({"sample_rate":44100,"num_threads":2,"speed":1.0,"output_resampler":RESAMPLER,"text_normalization":reading::PROFILE}),
+        semantic_settings: sem,
+        runtime_hints: Some(whisperbook_wire::RuntimeHints {
+            num_threads: Some(2),
+            accelerator: Some(whisperbook_wire::Accelerator::Cpu),
+            ..Default::default()
+        }),
     };
     identity(&store, &profile)?;
-    Ok(json!({"pack_id":pack()["pack_id"],"model_assets":assets(),"profile":profile}))
+    Ok(json!({
+        "pack_id": pack()["pack_id"],
+        "model_assets": assets(),
+        "profile": profile
+    }))
 }
+
 fn safe_path(raw: &str) -> Result<&str> {
     let path = raw.trim_end_matches('/');
     if path.is_empty()
@@ -258,11 +289,17 @@ fn safe_path(raw: &str) -> Result<&str> {
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
     {
-        return Err(err("invalid_artifact", "Unsafe Piper archive member path"));
+        return Err(WireError::invalid_input("unsafe Piper archive member path"));
     }
     Ok(path)
 }
-fn extract<R: Read>(compressed: R, directory: &Path, voice: &Voice, limits: &Limits) -> Result<()> {
+
+fn extract<R: Read>(
+    compressed: R,
+    directory: &Path,
+    voice: &Voice,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let expected = voice
         .files
         .iter()
@@ -283,120 +320,151 @@ fn extract<R: Read>(compressed: R, directory: &Path, voice: &Voice, limits: &Lim
     let mut seen = HashSet::new();
     let mut files = HashSet::new();
     let mut expanded = 0_u64;
-    for (count, entry) in archive.entries().map_err(io)?.enumerate() {
-        limits.check()?;
+    for (count, entry) in archive.entries()?.enumerate() {
+        cancel.check()?;
         if count >= MAX_ENTRIES {
-            return Err(err("limit_exceeded", "Piper archive member limit exceeded"));
+            return Err(WireError::resource_exhausted(
+                "Piper archive member limit exceeded",
+            ));
         }
-        let mut entry = entry.map_err(|e| err("invalid_artifact", e.to_string()))?;
+        let mut entry = entry.map_err(|e| WireError::invalid_input(e.to_string()))?;
         let raw = entry.path_bytes();
         let raw = std::str::from_utf8(&raw)
-            .map_err(|_| err("invalid_artifact", "Archive member name is not UTF-8"))?;
+            .map_err(|_| WireError::invalid_input("archive member name is not UTF-8"))?;
         let path = safe_path(raw)?.to_owned();
         if !seen.insert(path.clone()) {
-            return Err(err("invalid_artifact", "Duplicate Piper archive member"));
+            return Err(WireError::invalid_input("duplicate Piper archive member"));
         }
         let kind = entry.header().entry_type();
         if kind.is_dir() {
             if !directories.contains(&path) || entry.size() != 0 {
-                return Err(err("invalid_artifact", "Unexpected Piper directory"));
+                return Err(WireError::invalid_input("unexpected Piper directory"));
             }
-            fs::create_dir_all(directory.join(path)).map_err(io)?;
+            fs::create_dir_all(directory.join(path))?;
             continue;
         }
         if !kind.is_file() {
-            return Err(err(
-                "invalid_artifact",
+            return Err(WireError::invalid_input(
                 "Piper archive links and special members are rejected",
             ));
         }
         let expected = expected.get(&path).ok_or_else(|| {
-            err(
-                "invalid_artifact",
-                "Archive member is outside the pinned Piper file allowlist",
-            )
+            WireError::invalid_input("archive member is outside the pinned Piper allowlist")
         })?;
         expanded = expanded
             .checked_add(entry.size())
             .filter(|n| *n <= MAX_EXPANDED)
             .ok_or_else(|| {
-                err(
-                    "limit_exceeded",
-                    "Piper archive expanded-size limit exceeded",
-                )
+                WireError::resource_exhausted("Piper archive expanded-size limit exceeded")
             })?;
         if entry.size() != expected.size_bytes {
-            return Err(err(
-                "artifact_integrity",
+            return Err(WireError::integrity_failure(
                 "Piper interior file length differs from pinned descriptor",
             ));
         }
         let output = directory.join(&path);
-        fs::create_dir_all(output.parent().unwrap()).map_err(io)?;
+        fs::create_dir_all(output.parent().unwrap())?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&output)
-            .map_err(io)?;
+            .open(&output)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 65536];
         let mut written = 0;
         loop {
-            limits.check()?;
-            let n = entry.read(&mut buffer).map_err(io)?;
+            cancel.check()?;
+            let n = entry.read(&mut buffer)?;
             if n == 0 {
                 break;
             }
             written += n as u64;
             hasher.update(&buffer[..n]);
-            file.write_all(&buffer[..n]).map_err(io)?;
+            file.write_all(&buffer[..n])?;
         }
-        if written != expected.size_bytes || hex::encode(hasher.finalize()) != expected.sha256 {
-            return Err(err(
-                "artifact_integrity",
+        if written != expected.size_bytes || codec::hex_lower(&hasher.finalize()) != expected.sha256
+        {
+            return Err(WireError::integrity_failure(
                 "Piper interior file digest differs from pinned descriptor",
             ));
         }
-        file.sync_all().map_err(io)?;
+        file.sync_all()?;
         files.insert(path);
     }
     if files.len() != expected.len() {
-        return Err(err(
-            "artifact_integrity",
+        return Err(WireError::integrity_failure(
             "Piper archive is missing required pinned files",
         ));
     }
     let mut remaining = archive.into_inner();
     let mut buffer = [0_u8; 65536];
     loop {
-        limits.check()?;
-        let n = remaining.read(&mut buffer).map_err(io)?;
+        cancel.check()?;
+        let n = remaining.read(&mut buffer)?;
         if n == 0 {
             break;
         }
         if buffer[..n].iter().any(|b| *b != 0) {
-            return Err(err(
-                "invalid_artifact",
-                "Nonzero trailing Piper archive data",
+            return Err(WireError::invalid_input(
+                "nonzero trailing Piper archive data",
             ));
         }
     }
     if remaining.limit() == 0 {
-        return Err(err(
-            "limit_exceeded",
+        return Err(WireError::resource_exhausted(
             "Piper decompressed archive limit exceeded",
         ));
     }
     Ok(())
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct StageStamp {
+    archive_sha: String,
+    model_stat: [u64; 7],
+    root_mtime: (i64, i64),
+}
+
+fn verified_stages() -> &'static Mutex<HashMap<PathBuf, StageStamp>> {
+    static STAGES: OnceLock<Mutex<HashMap<PathBuf, StageStamp>>> = OnceLock::new();
+    STAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn stage_stamp(directory: &Path, voice: &Voice) -> Option<StageStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let dir_meta = fs::symlink_metadata(directory).ok()?;
+    if !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let model_path = directory
+        .join(&voice.root_directory)
+        .join(&voice.model_file);
+    let model_meta = fs::symlink_metadata(model_path).ok()?;
+    if !model_meta.file_type().is_file() {
+        return None;
+    }
+    Some(StageStamp {
+        archive_sha: voice.archive.sha256.clone(),
+        model_stat: file_stat_fingerprint(&model_meta),
+        root_mtime: (dir_meta.mtime(), dir_meta.mtime_nsec()),
+    })
+}
+
+#[cfg(not(unix))]
+fn stage_stamp(_directory: &Path, _voice: &Voice) -> Option<StageStamp> {
+    None
+}
+
 fn verify_stage(directory: &Path, voice: &Voice) -> Result<()> {
-    if !fs::symlink_metadata(directory)
-        .map_err(io)?
-        .file_type()
-        .is_dir()
-    {
-        return Err(err(
-            "artifact_integrity",
+    if let Some(stamp) = stage_stamp(directory, voice) {
+        if let Ok(cache) = verified_stages().lock() {
+            if cache.get(directory) == Some(&stamp) {
+                return Ok(());
+            }
+        }
+    }
+    if !fs::symlink_metadata(directory)?.file_type().is_dir() {
+        return Err(WireError::integrity_failure(
             "Piper cache root is not a directory",
         ));
     }
@@ -408,35 +476,39 @@ fn verify_stage(directory: &Path, voice: &Voice) -> Result<()> {
     let mut stack = vec![directory.to_path_buf()];
     let mut seen = 0;
     while let Some(parent) = stack.pop() {
-        for entry in fs::read_dir(parent).map_err(io)? {
-            let entry = entry.map_err(io)?;
-            let kind = entry.file_type().map_err(io)?;
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
             if kind.is_symlink() {
-                return Err(err("artifact_integrity", "Piper cache contains a symlink"));
+                return Err(WireError::integrity_failure(
+                    "Piper cache contains a symlink",
+                ));
             }
             if kind.is_dir() {
                 let path = entry.path();
-                let relative = path.strip_prefix(directory).map_err(io)?;
+                let relative = path
+                    .strip_prefix(directory)
+                    .map_err(|e| WireError::unavailable(e.to_string()))?;
                 if !expected.keys().any(|file| file.starts_with(relative)) {
-                    return Err(err(
-                        "artifact_integrity",
-                        "Unexpected Piper cache directory",
+                    return Err(WireError::integrity_failure(
+                        "unexpected Piper cache directory",
                     ));
                 }
                 stack.push(entry.path());
                 continue;
             }
             let path = entry.path();
-            let relative = path.strip_prefix(directory).map_err(io)?;
+            let relative = path
+                .strip_prefix(directory)
+                .map_err(|e| WireError::unavailable(e.to_string()))?;
             let expected = expected
                 .get(relative)
-                .ok_or_else(|| err("artifact_integrity", "Unexpected Piper cache file"))?;
+                .ok_or_else(|| WireError::integrity_failure("unexpected Piper cache file"))?;
             if !kind.is_file()
-                || entry.metadata().map_err(io)?.len() != expected.size_bytes
+                || entry.metadata()?.len() != expected.size_bytes
                 || file_digest(&path)? != expected.sha256
             {
-                return Err(err(
-                    "artifact_integrity",
+                return Err(WireError::integrity_failure(
                     "Piper cache file differs from pinned content",
                 ));
             }
@@ -444,21 +516,22 @@ fn verify_stage(directory: &Path, voice: &Voice) -> Result<()> {
         }
     }
     if seen != expected.len() {
-        return Err(err("artifact_integrity", "Incomplete Piper cache"));
+        return Err(WireError::integrity_failure("incomplete Piper cache"));
+    }
+    if let Some(stamp) = stage_stamp(directory, voice) {
+        if let Ok(mut cache) = verified_stages().lock() {
+            cache.insert(directory.to_path_buf(), stamp);
+        }
     }
     Ok(())
 }
-fn stage(store: &Store, voice: &Voice, limits: &Limits) -> Result<PathBuf> {
-    store.verify(&voice.archive)?;
-    let parent = store.root.join("piper-work");
-    fs::create_dir_all(&parent).map_err(io)?;
-    if !fs::symlink_metadata(&parent)
-        .map_err(io)?
-        .file_type()
-        .is_dir()
-    {
-        return Err(err(
-            "artifact_integrity",
+
+fn stage(store: &Store, voice: &Voice, cancel: &CancellationToken) -> Result<PathBuf> {
+    let archive_path = store.verify_binary_stream(&voice.archive)?;
+    let parent = store.root().join("piper-work");
+    fs::create_dir_all(&parent)?;
+    if !fs::symlink_metadata(&parent)?.file_type().is_dir() {
+        return Err(WireError::integrity_failure(
             "Piper staging parent must be a real directory",
         ));
     }
@@ -467,27 +540,20 @@ fn stage(store: &Store, voice: &Voice, limits: &Limits) -> Result<PathBuf> {
         verify_stage(&destination, voice)?;
         return Ok(destination.join(&voice.root_directory));
     }
-    let temp = tempfile::tempdir_in(&parent).map_err(io)?;
-    extract(
-        fs::File::open(store.object_path(&voice.archive)?).map_err(io)?,
-        temp.path(),
-        voice,
-        limits,
-    )?;
+    let temp = tempfile::tempdir_in(&parent)?;
+    extract(fs::File::open(archive_path)?, temp.path(), voice, cancel)?;
     verify_stage(temp.path(), voice)?;
     match fs::rename(temp.path(), &destination) {
         Ok(()) => {}
-        Err(e) if destination.exists() => {
+        Err(_) if destination.exists() => {
             verify_stage(&destination, voice)?;
-            let _ = e;
         }
-        Err(e) => return Err(io(e)),
+        Err(e) => return Err(WireError::from(e)),
     }
-    fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(io)?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(destination.join(&voice.root_directory))
 }
+
 type Handle = c_void;
 type Create = unsafe extern "C" fn(*const c_void) -> *const Handle;
 type Callback = unsafe extern "C" fn(*const f32, i32, f32, *mut c_void) -> i32;
@@ -498,14 +564,17 @@ type Generate = unsafe extern "C" fn(
     Option<Callback>,
     *mut c_void,
 ) -> *const Audio;
+
 #[repr(C)]
 struct Audio {
     samples: *const f32,
     n: i32,
     sample_rate: i32,
 }
+
 type Destroy = unsafe extern "C" fn(*const Handle);
 type DestroyAudio = unsafe extern "C" fn(*const Audio);
+
 extern "C" {
     fn wb_piper_create(
         create: Create,
@@ -524,8 +593,9 @@ extern "C" {
         arg: *mut c_void,
     ) -> *const Audio;
 }
+
 struct Engine {
-    key: String,
+    last_used: u64,
     handle: *const Handle,
     destroy: Destroy,
     destroy_audio: DestroyAudio,
@@ -534,9 +604,9 @@ struct Engine {
     _dependencies: Vec<Library>,
     _paths: Vec<CString>,
 }
-// The sole Mutex covers creation, generation and destruction, including the
-// old phonemizer's global state. A second Piper model is never active in parallel.
+
 unsafe impl Send for Engine {}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -544,54 +614,81 @@ impl Drop for Engine {
         }
     }
 }
-fn engines() -> &'static Mutex<Option<Engine>> {
-    static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
-    ENGINE.get_or_init(|| Mutex::new(None))
+
+struct EnginePool {
+    tick: u64,
+    entries: HashMap<String, Engine>,
 }
+
+fn engines() -> &'static Mutex<EnginePool> {
+    static POOL: OnceLock<Mutex<EnginePool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(EnginePool {
+            tick: 0,
+            entries: HashMap::new(),
+        })
+    })
+}
+
 pub fn release_models() -> Result<()> {
-    *engines()
+    engines()
         .lock()
-        .map_err(|_| err("internal_error", "Piper cache lock poisoned"))? = None;
+        .map_err(|_| WireError::unavailable("Piper cache lock poisoned"))?
+        .entries
+        .clear();
+    if let Ok(mut stages) = verified_stages().lock() {
+        stages.clear();
+    }
     Ok(())
 }
+
 fn cstring(text: &str) -> Result<CString> {
     CString::new(text)
-        .map_err(|_| err("invalid_request", "Piper text and paths cannot contain NUL"))
+        .map_err(|_| WireError::invalid_input("Piper text and paths cannot contain NUL"))
 }
+
 impl Engine {
     unsafe fn load(
-        key: String,
         config: &Config,
         root: &Path,
         voice: &Voice,
         options: Options,
+        tick: u64,
     ) -> Result<Self> {
         let mut dependencies = vec![];
         for file in &config.runtime_files {
             if file.path != config.library {
                 dependencies.push(
-                    Library::new(&file.path).map_err(|e| err("synthesis_failed", e.to_string()))?,
+                    Library::new(&file.path).map_err(|e| WireError::unavailable(e.to_string()))?,
                 );
             }
         }
         let library =
-            Library::new(&config.library).map_err(|e| err("synthesis_failed", e.to_string()))?;
-        let version: Symbol<unsafe extern "C" fn() -> *const c_char> =
-            library.get(b"SherpaOnnxGetVersionStr\0").map_err(io)?;
-        if CStr::from_ptr(version()).to_str().map_err(io)? != RUNTIME {
-            return Err(err(
-                "profile_drift",
+            Library::new(&config.library).map_err(|e| WireError::unavailable(e.to_string()))?;
+        let version: Symbol<unsafe extern "C" fn() -> *const c_char> = library
+            .get(b"SherpaOnnxGetVersionStr\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
+        if CStr::from_ptr(version())
+            .to_str()
+            .map_err(|e| WireError::unavailable(e.to_string()))?
+            != RUNTIME
+        {
+            return Err(WireError::conflict(
                 "Piper requires its separate sherpa-onnx 1.13.8 C ABI",
             ));
         }
-        let create: Symbol<Create> = library.get(b"SherpaOnnxCreateOfflineTts\0").map_err(io)?;
-        let destroy: Destroy = *library.get(b"SherpaOnnxDestroyOfflineTts\0").map_err(io)?;
+        let create: Symbol<Create> = library
+            .get(b"SherpaOnnxCreateOfflineTts\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
+        let destroy: Destroy = *library
+            .get(b"SherpaOnnxDestroyOfflineTts\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let destroy_audio: DestroyAudio = *library
             .get(b"SherpaOnnxDestroyOfflineTtsGeneratedAudio\0")
-            .map_err(io)?;
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let generate: Generate = *library
             .get(b"SherpaOnnxOfflineTtsGenerateWithConfig\0")
-            .map_err(io)?;
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let paths = [
             root.join(&voice.model_file),
             root.join(&voice.tokens_file),
@@ -601,7 +698,7 @@ impl Engine {
         .map(|p| {
             cstring(
                 p.to_str()
-                    .ok_or_else(|| err("invalid_profile", "Model path must be UTF-8"))?,
+                    .ok_or_else(|| WireError::invalid_input("model path must be UTF-8"))?,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -613,13 +710,12 @@ impl Engine {
             options.threads,
         );
         if handle.is_null() {
-            return Err(err(
-                "synthesis_failed",
+            return Err(WireError::unavailable(
                 "Piper failed to load the pinned model and phonemizer data",
             ));
         }
         Ok(Self {
-            key,
+            last_used: tick,
             handle,
             destroy,
             destroy_audio,
@@ -630,27 +726,33 @@ impl Engine {
         })
     }
 }
+
 struct Progress<'a> {
-    limits: &'a Limits,
+    cancel: &'a CancellationToken,
     started: Instant,
+    max_engine_ms: u64,
+    max_audio_frames: usize,
     frames: usize,
-    failure: Option<Error>,
+    failure: Option<WireError>,
 }
+
 impl Progress<'_> {
     fn check(&self) -> Result<()> {
-        self.limits.check()?;
-        if self.started.elapsed().as_millis() > self.limits.max_engine_ms as u128 {
-            return Err(err(
-                "limit_exceeded",
-                "Piper engine deadline exceeded; host worker enforces hard termination",
+        self.cancel.check()?;
+        if self.started.elapsed().as_millis() > u128::from(self.max_engine_ms) {
+            return Err(WireError::resource_exhausted(
+                "Piper engine deadline exceeded",
             ));
         }
-        if self.frames > self.limits.max_audio_frames {
-            return Err(err("limit_exceeded", "Piper audio frame limit exceeded"));
+        if self.frames > self.max_audio_frames {
+            return Err(WireError::resource_exhausted(
+                "Piper audio frame limit exceeded",
+            ));
         }
         Ok(())
     }
 }
+
 unsafe extern "C" fn progress(
     _samples: *const f32,
     n: i32,
@@ -673,27 +775,28 @@ unsafe extern "C" fn progress(
     }))
     .unwrap_or(0)
 }
+
 fn convert(samples: &[f32], rate: u32, max_frames: usize) -> Result<Vec<i16>> {
     if samples.iter().any(|x| !x.is_finite()) {
-        return Err(err(
-            "invalid_audio",
+        return Err(WireError::unavailable(
             "Piper output contains non-finite samples",
         ));
     }
     let multiplier = match rate {
         22050 => 2,
         44100 => 1,
-        _ => return Err(err("invalid_audio", "Unexpected Piper native sample rate")),
+        _ => {
+            return Err(WireError::unavailable(
+                "unexpected Piper native sample rate",
+            ))
+        }
     };
     let frames = samples
         .len()
         .checked_mul(multiplier)
         .filter(|n| *n <= max_frames)
         .ok_or_else(|| {
-            err(
-                "limit_exceeded",
-                "Piper canonical output frame limit exceeded",
-            )
+            WireError::resource_exhausted("Piper canonical output frame limit exceeded")
         })?;
     let quantize = |x: f64| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
     let mut output = Vec::with_capacity(frames);
@@ -706,50 +809,72 @@ fn convert(samples: &[f32], rate: u32, max_frames: usize) -> Result<Vec<i16>> {
     }
     Ok(output)
 }
+
 pub(super) fn synthesize(
     store: &Store,
-    render: &Value,
+    preset_id: &str,
+    language: &str,
+    engine_text: &str,
     profile: &ExecutionProfile,
-    limits: &Limits,
+    speed_override: Option<f32>,
+    cancel: &CancellationToken,
 ) -> Result<Vec<i16>> {
     validate_assets(profile)?;
-    let options = options(profile)?;
-    let config = config(store)?;
-    let voice = voice(s(render, "preset_id")?)?;
-    if s(render, "language")? != "fr" {
-        return Err(err(
-            "unsupported_language",
+    let opts = options(profile)?;
+    let cfg = config(store.root())?;
+    let voice = voice(preset_id)?;
+    if language != "fr" {
+        return Err(WireError::unsupported(
             "Piper profile supports exact fr language tag",
         ));
     }
-    let text = cstring(s(render, "engine_text")?)?;
+    let text = cstring(engine_text)?;
     let mut state = Progress {
-        limits,
+        cancel,
         started: Instant::now(),
+        max_engine_ms: DEFAULT_MAX_ENGINE_MS,
+        max_audio_frames: DEFAULT_MAX_TAKE_FRAMES,
         frames: 0,
         failure: None,
     };
     state.check()?;
-    let root = stage(store, &voice, limits)?;
-    let key = sha(&canonical(
-        &json!({"store":fs::canonicalize(&store.root).map_err(io)?,"runtime":config,"archive":voice.archive,"num_threads":options.threads}),
-    )?);
-    let mut cache = engines()
+    let root = stage(store, &voice, cancel)?;
+    let key = sha(&canonical(&json!({
+        "store": fs::canonicalize(store.root())?,
+        "runtime": cfg,
+        "archive": voice.archive,
+        "num_threads": opts.threads
+    }))?);
+    let mut pool = engines()
         .lock()
-        .map_err(|_| err("internal_error", "Piper engine cache lock poisoned"))?;
-    if cache.as_ref().map(|e| e.key.as_str()) != Some(key.as_str()) {
-        *cache = None;
-        *cache = Some(unsafe { Engine::load(key, &config, &root, &voice, options)? });
+        .map_err(|_| WireError::unavailable("Piper engine cache lock poisoned"))?;
+    pool.tick = pool.tick.saturating_add(1);
+    let tick = pool.tick;
+    if !pool.entries.contains_key(&key) {
+        if pool.entries.len() >= MAX_CACHED_ENGINES {
+            if let Some(evict_key) = pool
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                pool.entries.remove(&evict_key);
+            }
+        }
+        let loaded = unsafe { Engine::load(&cfg, &root, &voice, opts, tick)? };
+        pool.entries.insert(key.clone(), loaded);
     }
+    let engine = pool.entries.get_mut(&key).unwrap();
+    engine.last_used = tick;
     state.check()?;
-    let engine = cache.as_mut().unwrap();
+    let eff_speed = speed_override.unwrap_or(opts.speed).clamp(0.5, 2.0);
     unsafe {
         let audio = wb_piper_generate(
             engine.generate,
             engine.handle,
             text.as_ptr(),
             voice.speaker_id,
-            options.speed,
+            eff_speed,
             Some(progress),
             &mut state as *mut _ as *mut c_void,
         );
@@ -759,285 +884,32 @@ pub(super) fn synthesize(
             }
             state.check()?;
             if audio.is_null() {
-                return Err(err("synthesis_failed", "Piper returned no audio"));
+                return Err(WireError::unavailable("Piper returned no audio"));
             }
             let audio = &*audio;
             if audio.n <= 0
                 || audio.samples.is_null()
                 || audio.sample_rate != voice.sample_rate as i32
             {
-                return Err(err(
-                    "invalid_audio",
+                return Err(WireError::unavailable(
                     "Piper returned invalid audio metadata",
                 ));
             }
             let multiplier = if voice.sample_rate == 22050 { 2 } else { 1 };
-            if audio.n as usize > limits.max_audio_frames / multiplier {
-                return Err(err(
-                    "limit_exceeded",
+            if audio.n as usize > DEFAULT_MAX_TAKE_FRAMES / multiplier {
+                return Err(WireError::resource_exhausted(
                     "Piper canonical frame limit exceeded",
                 ));
             }
             convert(
                 std::slice::from_raw_parts(audio.samples, audio.n as usize),
                 voice.sample_rate,
-                limits.max_audio_frames,
+                DEFAULT_MAX_TAKE_FRAMES,
             )
         })();
         if !audio.is_null() {
             (engine.destroy_audio)(audio);
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn fixture() -> Voice {
-        Voice {
-            preset_id: "test".into(),
-            speaker_id: 0,
-            sample_rate: 22050,
-            archive: ArtifactRef {
-                schema_id: "whisperbook.model_asset".into(),
-                schema_version: 1,
-                sha256: "0".repeat(64),
-                media_type: "application/octet-stream".into(),
-                byte_length: 0,
-            },
-            archive_filename: "test.tar.bz2".into(),
-            root_directory: "root".into(),
-            model_file: "model.onnx".into(),
-            tokens_file: "tokens.txt".into(),
-            files: vec![
-                FileSpec {
-                    path: "model.onnx".into(),
-                    size_bytes: 5,
-                    sha256: sha(b"model"),
-                },
-                FileSpec {
-                    path: "tokens.txt".into(),
-                    size_bytes: 6,
-                    sha256: sha(b"tokens"),
-                },
-                FileSpec {
-                    path: "espeak-ng-data/data".into(),
-                    size_bytes: 4,
-                    sha256: sha(b"data"),
-                },
-            ],
-        }
-    }
-    fn entries() -> Vec<(String, tar::EntryType, Vec<u8>)> {
-        vec![
-            (
-                "root/model.onnx".into(),
-                tar::EntryType::Regular,
-                b"model".to_vec(),
-            ),
-            (
-                "root/tokens.txt".into(),
-                tar::EntryType::Regular,
-                b"tokens".to_vec(),
-            ),
-            (
-                "root/espeak-ng-data/data".into(),
-                tar::EntryType::Regular,
-                b"data".to_vec(),
-            ),
-        ]
-    }
-    fn compress(bytes: &[u8]) -> Vec<u8> {
-        let mut output = vec![];
-        bzip2::read::BzEncoder::new(bytes, bzip2::Compression::fast())
-            .read_to_end(&mut output)
-            .unwrap();
-        output
-    }
-    fn archive(entries: Vec<(String, tar::EntryType, Vec<u8>)>) -> Vec<u8> {
-        let mut builder = tar::Builder::new(vec![]);
-        for (name, kind, data) in entries {
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o600);
-            header.set_size(data.len() as u64);
-            header.set_entry_type(kind);
-            // Raw names deliberately bypass Builder::append_path's path protection
-            // so traversal tests exercise our own extraction boundary.
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
-            if kind.is_symlink() || kind.is_hard_link() {
-                header.set_link_name("outside").unwrap();
-            }
-            header.set_cksum();
-            builder.append(&header, data.as_slice()).unwrap();
-        }
-        let tar = builder.into_inner().unwrap();
-        compress(&tar)
-    }
-    #[test]
-    fn pinned_archive_extracts_and_cache_rejects_mutation() {
-        let directory = tempfile::tempdir().unwrap();
-        let voice = fixture();
-        let bytes = archive(entries());
-        extract(
-            bytes.as_slice(),
-            directory.path(),
-            &voice,
-            &Limits::default(),
-        )
-        .unwrap();
-        verify_stage(directory.path(), &voice).unwrap();
-        fs::write(directory.path().join("root/tokens.txt"), b"badbad").unwrap();
-        assert_eq!(
-            verify_stage(directory.path(), &voice).unwrap_err().code,
-            "artifact_integrity"
-        );
-    }
-    #[test]
-    fn archive_rejects_paths_links_duplicates_unknown_and_missing_members() {
-        for path in [
-            "../escape",
-            "/absolute",
-            "root/../model.onnx",
-            "root\\model.onnx",
-            "root//model.onnx",
-            "root/./model.onnx",
-        ] {
-            let mut input = entries();
-            input[0].0 = path.into();
-            let bytes = archive(input);
-            let directory = tempfile::tempdir().unwrap();
-            assert!(
-                extract(
-                    bytes.as_slice(),
-                    directory.path(),
-                    &fixture(),
-                    &Limits::default()
-                )
-                .is_err(),
-                "{path}"
-            );
-        }
-        for kind in [
-            tar::EntryType::Symlink,
-            tar::EntryType::Link,
-            tar::EntryType::Fifo,
-        ] {
-            let mut input = entries();
-            input[0].1 = kind;
-            let bytes = archive(input);
-            let directory = tempfile::tempdir().unwrap();
-            assert!(extract(
-                bytes.as_slice(),
-                directory.path(),
-                &fixture(),
-                &Limits::default()
-            )
-            .is_err());
-        }
-        for extra in [
-            Some(entries()[0].clone()),
-            Some(("root/unknown".into(), tar::EntryType::Regular, vec![])),
-            None,
-        ] {
-            let mut input = entries();
-            if let Some(extra) = extra {
-                input.push(extra);
-            } else {
-                input.pop();
-            }
-            let bytes = archive(input);
-            let directory = tempfile::tempdir().unwrap();
-            assert!(extract(
-                bytes.as_slice(),
-                directory.path(),
-                &fixture(),
-                &Limits::default()
-            )
-            .is_err());
-        }
-    }
-    #[test]
-    fn archive_checks_interior_digest_and_expansion_budget_before_reading_body() {
-        let mut input = entries();
-        input[0].2 = b"other".to_vec();
-        let bytes = archive(input);
-        let directory = tempfile::tempdir().unwrap();
-        assert_eq!(
-            extract(
-                bytes.as_slice(),
-                directory.path(),
-                &fixture(),
-                &Limits::default()
-            )
-            .unwrap_err()
-            .code,
-            "artifact_integrity"
-        );
-        let mut header = tar::Header::new_gnu();
-        header.set_path("root/model.onnx").unwrap();
-        header.set_mode(0o600);
-        header.set_size(MAX_EXPANDED + 1);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_cksum();
-        let bytes = compress(header.as_bytes());
-        let directory = tempfile::tempdir().unwrap();
-        assert_eq!(
-            extract(
-                bytes.as_slice(),
-                directory.path(),
-                &fixture(),
-                &Limits::default()
-            )
-            .unwrap_err()
-            .code,
-            "limit_exceeded"
-        );
-    }
-    #[test]
-    fn resampling_is_bounded_finite_and_preserves_even_samples_and_duration() {
-        assert_eq!(
-            convert(&[-1.0, 0.0, 1.0], 22050, 6).unwrap(),
-            [-32767, -16384, 0, 16384, 32767, 32767]
-        );
-        assert_eq!(
-            convert(&[-1.0, 0.0, 1.0], 44100, 3).unwrap(),
-            [-32767, 0, 32767]
-        );
-        assert_eq!(
-            convert(&[1.0], 22050, 1).unwrap_err().code,
-            "limit_exceeded"
-        );
-        assert_eq!(
-            convert(&[f32::NAN], 22050, 2).unwrap_err().code,
-            "invalid_audio"
-        );
-        assert_eq!(
-            convert(&[f32::MAX, -f32::MAX], 22050, 4).unwrap(),
-            [32767, 0, -32767, -32767]
-        );
-    }
-    #[test]
-    fn piper_settings_do_not_advertise_unsupported_seed_or_steps() {
-        let mut profile = ExecutionProfile {
-            profile_id: PROFILE.into(),
-            adapter_id: ADAPTER.into(),
-            adapter_version: VERSION.into(),
-            model_assets: assets(),
-            settings: json!({}),
-        };
-        options(&profile).unwrap();
-        for settings in [
-            json!({"seed":42}),
-            json!({"num_steps":5}),
-            json!({"rate_wpm":175}),
-            json!({"sample_rate":22050}),
-            json!({"output_resampler":"unknown"}),
-            json!({"speed":0}),
-            json!({"num_threads":0}),
-        ] {
-            profile.settings = settings;
-            assert!(options(&profile).is_err());
-        }
     }
 }

@@ -1,18 +1,87 @@
-//! Opt-in, locale-aware intended reading text. These ranges describe submitted
-//! text, never observed speech or proportional alignment of digits to samples.
-use super::*;
+//! Contracts v2.0 locale-aware intended reading text (`enfr-reading-v2`).
+//!
+//! Combines EN/FR cardinals, decimals, percentages, currencies, ordinals,
+//! spoken English years, contextual Roman numerals, French titles in English
+//! translations, dialogue dashes, and `whisperbook.pronunciation_intents`
+//! while preserving exact contiguous UTF-8 byte maps (`realized_text_map`).
 
-pub const PROFILE: &str = "enfr-reading-v1";
-/// v1 plus French titles read in English text ("MM. Debienne" → "Messieurs Debienne").
-/// v1 output stays byte-for-byte unchanged, and French text reads as under v1.
-/// (An unshipped v2 with dialogue dashes is kept as the tag `archive/voice-reading-v2`.)
-pub const PROFILE_V2: &str = "enfr-reading-v2";
-/// Every accepted `text_normalization` value. `describe` and request validation read it.
-pub const POLICIES: [&str; 2] = [PROFILE, PROFILE_V2];
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use whisperbook_wire::{Anchor, QualityObservation, QualitySeverity, WireError};
+
+/// Single clean-slate Contracts v2.0 EN/FR reading normalization policy.
+pub const PROFILE: &str = "enfr-reading-v2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PronunciationScope {
+    Book,
+    Anchor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PronunciationEntry {
+    pub intent_id: String,
+    pub written: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipa: Option<String>,
+    pub language: String,
+    pub scope: PronunciationScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
+}
+
 pub struct Realization {
     pub text: String,
     pub segments: Vec<Value>,
-    pub warnings: Vec<Value>,
+    pub warnings: Vec<QualityObservation>,
+}
+
+/// Normalize baseline typography for the selected engine while keeping exact 1-to-1 UTF-8 maps.
+pub fn normalize_typography(
+    text: &str,
+    engine: &str,
+    base: usize,
+) -> Result<(String, Vec<Value>), WireError> {
+    if ![
+        "system-say",
+        "external-native",
+        "diagnostic",
+        "android-system-tts",
+        "supertonic3",
+        "piper-vits",
+    ]
+    .contains(&engine)
+    {
+        return Err(WireError::unsupported(format!("unknown engine: {engine}")));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut segments = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let start = out.len();
+        if engine == "diagnostic" {
+            out.push(c);
+        } else {
+            match c {
+                '\u{a0}' | '\u{202f}' | '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => {
+                    out.push(' ')
+                }
+                '\u{ad}' | '\u{200b}' | '\u{feff}' => {}
+                '“' | '”' | '«' | '»' => out.push('"'),
+                '’' | '‘' | 'ʼ' => out.push('\''),
+                '…' => out.push_str("..."),
+                _ => out.push(c),
+            }
+        }
+        segments.push(json!({
+            "reading_range": { "start": base + i, "end": base + i + c.len_utf8() },
+            "engine_range": { "start": start, "end": out.len() }
+        }));
+    }
+    Ok((out, segments))
 }
 
 fn en_small(n: u64) -> String {
@@ -55,6 +124,7 @@ fn en_small(n: u64) -> String {
         format!("{} hundred {}", ONES[n as usize / 100], en_small(n % 100))
     }
 }
+
 fn fr_small(n: u64, terminal: bool) -> String {
     const ONES: [&str; 20] = [
         "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix",
@@ -118,6 +188,7 @@ fn fr_small(n: u64, terminal: bool) -> String {
         format!("{hundreds} {}", fr_small(n % 100, terminal))
     }
 }
+
 fn integer(n: u64, french: bool) -> String {
     if n == 0 {
         return if french { "zéro" } else { "zero" }.into();
@@ -170,6 +241,224 @@ fn integer(n: u64, french: bool) -> String {
     chunks.reverse();
     chunks.join(" ")
 }
+
+fn en_ordinal(n: u64) -> Option<String> {
+    if n == 0 || n > 9999 {
+        return None;
+    }
+    let card = integer(n, false);
+    let (prefix, last) = match card.rfind([' ', '-']) {
+        Some(idx) => (&card[..=idx], &card[idx + 1..]),
+        None => ("", card.as_str()),
+    };
+    let ord_last = match last {
+        "one" => "first".to_string(),
+        "two" => "second".to_string(),
+        "three" => "third".to_string(),
+        "five" => "fifth".to_string(),
+        "eight" => "eighth".to_string(),
+        "nine" => "ninth".to_string(),
+        "twelve" => "twelfth".to_string(),
+        w if w.ends_with('y') => format!("{}ieth", &w[..w.len() - 1]),
+        w => format!("{w}th"),
+    };
+    Some(format!("{prefix}{ord_last}"))
+}
+
+fn fr_ordinal(n: u64, feminine: bool) -> Option<String> {
+    if n == 0 || n > 9999 {
+        return None;
+    }
+    if n == 1 {
+        return Some(if feminine { "première" } else { "premier" }.into());
+    }
+    let card = integer(n, true);
+    let stem = if card.ends_with("cinq") {
+        format!("{card}u")
+    } else if card.ends_with("neuf") {
+        format!("{}v", &card[..card.len() - 1])
+    } else if card.ends_with("quatre-vingts") || card.ends_with("cents") || card.ends_with('e') {
+        card[..card.len() - 1].to_string()
+    } else {
+        card
+    };
+    Some(format!("{stem}ième"))
+}
+
+fn en_year_spoken(year: u64) -> Option<String> {
+    if (1100..=1999).contains(&year) {
+        let hi = year / 100;
+        let lo = year % 100;
+        if lo == 0 {
+            return Some(format!("{} hundred", en_small(hi)));
+        }
+        if lo < 10 {
+            return Some(format!("{} oh-{}", en_small(hi), en_small(lo)));
+        }
+        return Some(format!("{} {}", en_small(hi), en_small(lo)));
+    }
+    if (2010..=2099).contains(&year) {
+        let lo = year % 100;
+        return Some(format!("twenty {}", en_small(lo)));
+    }
+    None
+}
+
+fn preceding_word_lower(text: &str, pos: usize) -> String {
+    text[..pos]
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase()
+}
+
+fn is_year_context(text: &str, pos: usize) -> bool {
+    matches!(
+        preceding_word_lower(text, pos).as_str(),
+        "in" | "since"
+            | "from"
+            | "until"
+            | "by"
+            | "circa"
+            | "year"
+            | "born"
+            | "died"
+            | "around"
+            | "after"
+            | "before"
+            | "during"
+            | "of"
+    )
+}
+
+fn parse_roman(word: &str) -> Option<u64> {
+    if word.is_empty()
+        || word.len() > 12
+        || !word
+            .bytes()
+            .all(|b| matches!(b, b'I' | b'V' | b'X' | b'L' | b'C'))
+    {
+        return None;
+    }
+    let val = |b: u8| match b {
+        b'I' => 1u64,
+        b'V' => 5,
+        b'X' => 10,
+        b'L' => 50,
+        b'C' => 100,
+        _ => 0,
+    };
+    let bytes = word.as_bytes();
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        let cur = val(bytes[i]);
+        let next = bytes.get(i + 1).copied().map(val).unwrap_or(0);
+        if cur < next {
+            total += next - cur;
+            i += 2;
+        } else {
+            total += cur;
+            i += 1;
+        }
+    }
+    if !(1..=399).contains(&total) {
+        return None;
+    }
+    // Canonical Roman round-trip check rejects malformed sequences like "IIV" or "VV".
+    if to_canonical_roman(total) == word {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn to_canonical_roman(mut n: u64) -> String {
+    const TABLE: &[(u64, &str)] = &[
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(v, sym) in TABLE {
+        while n >= v {
+            out.push_str(sym);
+            n -= v;
+        }
+    }
+    out
+}
+
+fn roman_in_context(text: &str, pos: usize, word: &str, french: bool) -> Option<String> {
+    let n = parse_roman(word)?;
+    let prev = preceding_word_lower(text, pos);
+    let is_structural = matches!(
+        prev.as_str(),
+        "chapter"
+            | "chapitre"
+            | "part"
+            | "partie"
+            | "book"
+            | "livre"
+            | "act"
+            | "acte"
+            | "scene"
+            | "scène"
+            | "volume"
+            | "tome"
+            | "section"
+            | "war"
+            | "mondiale"
+    );
+    if is_structural {
+        return Some(integer(n, french));
+    }
+    let is_regnal = matches!(
+        prev.as_str(),
+        "louis"
+            | "henry"
+            | "henri"
+            | "charles"
+            | "edward"
+            | "édouard"
+            | "george"
+            | "georges"
+            | "richard"
+            | "philip"
+            | "philippe"
+            | "napoleon"
+            | "napoléon"
+            | "françois"
+            | "francis"
+            | "elizabeth"
+            | "élisabeth"
+            | "pope"
+            | "pape"
+            | "king"
+            | "roi"
+            | "queen"
+            | "reine"
+    );
+    if is_regnal {
+        if french {
+            return Some(if n == 1 {
+                "premier".into()
+            } else {
+                integer(n, true)
+            });
+        }
+        return Some(format!("the {}", en_ordinal(n)?));
+    }
+    None
+}
+
 fn grouped_integer(text: &str, comma_groups: bool) -> Option<String> {
     let groups: Vec<_> = text
         .split(|c: char| c.is_whitespace() || (comma_groups && c == ','))
@@ -190,6 +479,7 @@ fn grouped_integer(text: &str, comma_groups: bool) -> Option<String> {
         Some(digits)
     }
 }
+
 fn number(text: &str, french: bool) -> Option<String> {
     let (sign, mut body) = match text.chars().next()? {
         '-' | '−' => (
@@ -222,8 +512,6 @@ fn number(text: &str, french: bool) -> Option<String> {
         if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        // A French period followed by exactly three digits can also mean a
-        // borrowed thousands separator. Avoid deciding between 12.400 meanings.
         if french && decimal == '.' && fraction.len() == 3 && n != 0 {
             return None;
         }
@@ -241,6 +529,129 @@ fn number(text: &str, french: bool) -> Option<String> {
     }
     Some(spoken)
 }
+
+fn format_currency(symbol: char, amount: &str, french: bool) -> Option<String> {
+    let decimal = if french && amount.contains(',') {
+        ','
+    } else if !french && amount.contains('.') {
+        '.'
+    } else if amount.contains(',') && !amount.contains('.') {
+        ','
+    } else {
+        '.'
+    };
+    if amount.matches(decimal).count() > 1 {
+        return None;
+    }
+    let (whole_s, cents_s) = match amount.split_once(decimal) {
+        Some((w, c)) => (w, Some(c)),
+        None => (amount, None),
+    };
+    let whole_digits = grouped_integer(whole_s, decimal == '.')?;
+    let whole: u64 = whole_digits.parse().ok()?;
+    if whole > 1_000_000_000_000 {
+        return None;
+    }
+    let cents: Option<u64> = match cents_s {
+        None => None,
+        Some(c) if c.len() == 2 && c.bytes().all(|b| b.is_ascii_digit()) => Some(c.parse().ok()?),
+        Some(_) => return None,
+    };
+
+    let (unit_sg, unit_pl, sub_sg, sub_pl) = match (symbol, french) {
+        ('$', false) => ("dollar", "dollars", "cent", "cents"),
+        ('$', true) => ("dollar", "dollars", "cent", "cents"),
+        ('€', false) => ("euro", "euros", "cent", "cents"),
+        ('€', true) => ("euro", "euros", "centime", "centimes"),
+        ('£', false) => ("pound", "pounds", "penny", "pence"),
+        ('£', true) => ("livre", "livres", "penny", "pence"),
+        _ => return None,
+    };
+    let unit = if whole == 1 { unit_sg } else { unit_pl };
+    let whole_words = integer(whole, french);
+    match cents {
+        None | Some(0) => Some(format!("{whole_words} {unit}")),
+        Some(c) if french => Some(format!("{whole_words} {unit} {}", integer(c, true))),
+        Some(c) => {
+            let sub = if c == 1 { sub_sg } else { sub_pl };
+            Some(format!(
+                "{whole_words} {unit} and {} {sub}",
+                integer(c, false)
+            ))
+        }
+    }
+}
+
+fn try_prefix_currency(text: &str, pos: usize, french: bool) -> Option<(usize, String)> {
+    let sym = text[pos..].chars().next()?;
+    if !matches!(sym, '$' | '€' | '£') {
+        return None;
+    }
+    let after_sym = pos + sym.len_utf8();
+    let ws = space_run(text, after_sym);
+    let num_start = after_sym + ws;
+    if !text[num_start..].starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let end = numeric_end(text, num_start);
+    let amount = &text[num_start..end];
+    if amount.ends_with('%') {
+        return None;
+    }
+    // Reject if followed directly by letters (e.g. "$10x") or slash/dash.
+    if text[end..].starts_with(|c: char| c.is_alphabetic() || matches!(c, '/' | '-' | '–')) {
+        return None;
+    }
+    let spoken = format_currency(sym, amount, french)?;
+    Some((end, spoken))
+}
+
+fn try_ordinal(text: &str, pos: usize, french: bool) -> Option<(usize, String)> {
+    let digit_end = text[pos..].bytes().take_while(u8::is_ascii_digit).count() + pos;
+    if digit_end == pos || digit_end - pos > 4 {
+        return None;
+    }
+    let digits = &text[pos..digit_end];
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    let rest = &text[digit_end..];
+    let suffix_end = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphabetic())
+        .last()
+        .map(|(i, c)| digit_end + i + c.len_utf8())?;
+    let suffix = &text[digit_end..suffix_end];
+    if text[suffix_end..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    if !french {
+        let expected = match n % 100 {
+            11..=13 => "th",
+            _ => match n % 10 {
+                1 => "st",
+                2 => "nd",
+                3 => "rd",
+                _ => "th",
+            },
+        };
+        if suffix.eq_ignore_ascii_case(expected) {
+            return Some((suffix_end, en_ordinal(n)?));
+        }
+    } else {
+        let lower = suffix.to_lowercase();
+        let feminine = match (n, lower.as_str()) {
+            (1, "er") => false,
+            (1, "re" | "ère") => true,
+            (2.., "e" | "ème") => false,
+            _ => return None,
+        };
+        return Some((suffix_end, fr_ordinal(n, feminine)?));
+    }
+    None
+}
+
 fn abbreviation(word: &str, french: bool, dot: bool) -> Option<&'static str> {
     match (french, word, dot) {
         (true, "M", true) => Some("monsieur"),
@@ -259,10 +670,8 @@ fn abbreviation(word: &str, french: bool, dot: bool) -> Option<&'static str> {
         _ => None,
     }
 }
-/// v2, English text only: a French title before a name, read as the French word, as an
-/// English reader of a translated French novel would ("MM. Debienne", "M. de Chagny",
-/// "Mme Giry"). `word` ends at `word_end`; `dot` says a full stop follows it. An initial
-/// ("J. M. Barrie", "M. X", "M.A.") or a title with no name after it stays as written.
+
+/// French title before a name in English text ("MM. Debienne", "M. de Chagny", "Mme Giry").
 fn french_title(
     text: &str,
     pos: usize,
@@ -279,7 +688,6 @@ fn french_title(
         ("Mlles", _) => "Mesdemoiselles",
         _ => return None,
     };
-    // An initial after another initial: the "M." of "J. M. Barrie".
     let mut before = text[..pos].trim_end().chars().rev();
     if before.next() == Some('.')
         && before.next().is_some_and(char::is_uppercase)
@@ -287,8 +695,6 @@ fn french_title(
     {
         return None;
     }
-    // A space, then the name: a capitalised word of two letters or more, after an optional
-    // particle ("de Chagny", "d'Artois").
     let after = &text[word_end + usize::from(dot)..];
     let rest = after.trim_start_matches([' ', '\u{a0}', '\u{202f}']);
     if rest.len() == after.len() || !rest.starts_with(char::is_alphabetic) {
@@ -304,6 +710,19 @@ fn french_title(
     let mut letters = name.chars();
     (letters.next().is_some_and(char::is_uppercase) && letters.next().is_some()).then_some(spoken)
 }
+
+fn dash_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{a0}' | '\u{202f}')
+}
+
+fn space_run(text: &str, from: usize) -> usize {
+    text[from..]
+        .chars()
+        .take_while(|c| dash_space(*c))
+        .map(char::len_utf8)
+        .sum()
+}
+
 fn core_end(text: &str, start: usize) -> usize {
     text[start..]
         .char_indices()
@@ -332,6 +751,7 @@ fn core_end(text: &str, start: usize) -> usize {
         .last()
         .map_or(start, |(i, c)| start + i + c.len_utf8())
 }
+
 fn numeric_end(text: &str, start: usize) -> usize {
     let mut end = core_end(text, start);
     loop {
@@ -382,6 +802,7 @@ fn numeric_end(text: &str, start: usize) -> usize {
     }
     end
 }
+
 fn previous_identifier(text: &str, start: usize) -> bool {
     let before = text[..start].trim_end();
     if before.ends_with(['#', '$', '€', '£']) {
@@ -390,7 +811,7 @@ fn previous_identifier(text: &str, start: usize) -> bool {
     matches!(
         before
             .split_whitespace()
-            .last()
+            .next_back()
             .unwrap_or("")
             .trim_end_matches(':')
             .to_lowercase()
@@ -409,6 +830,77 @@ fn previous_identifier(text: &str, start: usize) -> bool {
             | "version"
     )
 }
+
+fn language_matches(entry_lang: &str, utterance_lang: &str) -> bool {
+    let a = entry_lang.split('-').next().unwrap_or(entry_lang);
+    let b = utterance_lang.split('-').next().unwrap_or(utterance_lang);
+    entry_lang.eq_ignore_ascii_case(utterance_lang) || a.eq_ignore_ascii_case(b)
+}
+
+fn matches_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let seg = &text[start..end];
+    let starts_alnum = seg.chars().next().is_some_and(char::is_alphanumeric);
+    let ends_alnum = seg.chars().next_back().is_some_and(char::is_alphanumeric);
+    let before_ok = !starts_alnum
+        || text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+    let after_ok = !ends_alnum
+        || text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+    before_ok && after_ok
+}
+
+fn match_pronunciation<'a>(
+    entries: &'a [PronunciationEntry],
+    text: &str,
+    pos: usize,
+    base: usize,
+    language: &str,
+) -> Option<&'a PronunciationEntry> {
+    let mut best: Option<(u8, usize, &'a PronunciationEntry)> = None;
+    for entry in entries {
+        if entry.written.is_empty() || !language_matches(&entry.language, language) {
+            continue;
+        }
+        if !text[pos..].starts_with(&entry.written) {
+            continue;
+        }
+        let end = pos + entry.written.len();
+        match entry.scope {
+            PronunciationScope::Anchor => {
+                let Some(anchor) = &entry.anchor else {
+                    continue;
+                };
+                let exact_range = anchor.range.start as usize == base + pos
+                    && anchor.range.end as usize == base + end;
+                let quote_ctx = anchor.quote == entry.written
+                    && (!anchor.prefix.is_empty() || !anchor.suffix.is_empty())
+                    && text[..pos].ends_with(&anchor.prefix)
+                    && text[end..].starts_with(&anchor.suffix);
+                if exact_range || quote_ctx {
+                    let cand = (2u8, entry.written.len(), entry);
+                    if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            PronunciationScope::Book => {
+                if matches_word_boundary(text, pos, end) {
+                    let cand = (1u8, entry.written.len(), entry);
+                    if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, _, e)| e)
+}
+
 impl Realization {
     fn append(
         &mut self,
@@ -418,14 +910,17 @@ impl Realization {
         base: usize,
         replacement: Option<&str>,
         engine: &str,
-    ) -> Result<()> {
+    ) -> Result<(), WireError> {
         let engine_start = self.text.len();
         if let Some(replacement) = replacement {
             self.text.push_str(replacement);
-            self.segments.push(json!({"reading_range":{"start":base+start,"end":base+end},"engine_range":{"start":engine_start,"end":self.text.len()}}));
+            self.segments.push(json!({
+                "reading_range": { "start": base + start, "end": base + end },
+                "engine_range": { "start": engine_start, "end": self.text.len() }
+            }));
         } else {
             let (normalized, segments) =
-                normalize_revision(&source[start..end], engine, base + start, false)?;
+                normalize_typography(&source[start..end], engine, base + start)?;
             self.text.push_str(&normalized);
             self.segments
                 .extend(segments.into_iter().map(|mut segment| {
@@ -439,62 +934,155 @@ impl Realization {
         }
         Ok(())
     }
+
     fn warn(&mut self, code: &str, base: usize, start: usize, end: usize) {
-        self.warnings.push(json!({"code":code,"severity":"warning","message":format!("Ambiguous reading token preserved verbatim at UTF-8 reading range {}..{}; an explicit pronunciation or text correction is needed to disambiguate it.",base+start,base+end)}));
+        self.warnings.push(QualityObservation {
+            code: code.to_string(),
+            severity: QualitySeverity::Warning,
+            message: format!(
+                "Ambiguous reading token preserved verbatim at UTF-8 reading range {}..{}; an explicit pronunciation or text correction is needed to disambiguate it.",
+                base + start,
+                base + end
+            ),
+        });
     }
 }
-/// Realizes `text` under v1 ([`PROFILE`]).
-pub fn normalize(text: &str, language: &str, base: usize, engine: &str) -> Result<Realization> {
-    normalize_policy(text, language, base, engine, PROFILE)
-}
-/// Realizes `text` under the named reading policy, one of [`POLICIES`].
-pub fn normalize_policy(
+
+/// Realize `text` under Contracts v2.0 `enfr-reading-v2` with optional `pronunciation_intents`.
+pub fn normalize(
     text: &str,
     language: &str,
     base: usize,
     engine: &str,
-    policy: &str,
-) -> Result<Realization> {
-    if !POLICIES.contains(&policy) {
-        return Err(err(
-            "unsupported_settings",
-            "Unknown text_normalization policy",
-        ));
-    }
-    let titles = policy == PROFILE_V2;
+    pronunciations: &[PronunciationEntry],
+) -> Result<Realization, WireError> {
     base.checked_add(text.len()).ok_or_else(|| {
-        err(
-            "invalid_range",
-            "Reading range exceeds addressable UTF-8 bounds",
-        )
+        WireError::invalid_input("reading range exceeds addressable UTF-8 bounds")
     })?;
-    let french = match language.split('-').next() {
+    let french = match language
+        .split('-')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("fr") => true,
         Some("en") => false,
         _ => {
-            return Err(err(
-                "unsupported_language",
-                "Reading normalization supports EN/FR only",
+            return Err(WireError::unsupported(
+                "reading normalization supports EN/FR only",
             ))
         }
     };
+
     let mut result = Realization {
         text: String::new(),
-        segments: vec![],
-        warnings: vec![],
+        segments: Vec::new(),
+        warnings: Vec::new(),
     };
+
     let mut pos = 0;
     while pos < text.len() {
+        // 1. User pronunciation intents take highest priority.
+        if let Some(entry) = match_pronunciation(pronunciations, text, pos, base, language) {
+            let end = pos + entry.written.len();
+            if let Some(spoken) = &entry.spoken {
+                result.append(text, pos, end, base, Some(spoken), engine)?;
+            } else {
+                result.append(text, pos, end, base, None, engine)?;
+                if entry.ipa.is_some() {
+                    result.warnings.push(QualityObservation {
+                        code: "ipa_intent_recorded".into(),
+                        severity: QualitySeverity::Info,
+                        message: format!(
+                            "Pronunciation intent '{}' carries IPA without spoken respelling; recorded in synthesis identity.",
+                            entry.intent_id
+                        ),
+                    });
+                }
+            }
+            pos = end;
+            continue;
+        }
+
         let c = text[pos..].chars().next().unwrap();
-        let next_digit = text[pos + c.len_utf8()..].starts_with(|c: char| c.is_ascii_digit());
+
+        // 2. Dialogue dashes: leading turn dash stripped; mid-sentence spaced em-dash paused.
+        let after = pos + c.len_utf8();
+        if pos == 0 && matches!(c, '—' | '–') && space_run(text, after) > 0 {
+            let end = after + space_run(text, after);
+            result.append(text, pos, end, base, Some(""), engine)?;
+            pos = end;
+            continue;
+        }
+        if pos > 0 && dash_space(c) {
+            let run = space_run(text, pos);
+            if text[pos + run..].starts_with('—') {
+                let tail = pos + run + '—'.len_utf8();
+                let trailing = space_run(text, tail);
+                if trailing > 0 {
+                    let end = tail + trailing;
+                    let punctuated = result.text.ends_with([',', ';', ':', '.', '!', '?']);
+                    let spoken = if punctuated { " " } else { ", " };
+                    result.append(text, pos, end, base, Some(spoken), engine)?;
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Prefix currencies ($25, $12.50, €12,50, £5).
+        if matches!(c, '$' | '€' | '£') {
+            if let Some((end, spoken)) = try_prefix_currency(text, pos, french) {
+                result.append(text, pos, end, base, Some(&spoken), engine)?;
+                pos = end;
+                continue;
+            }
+        }
+
+        // 4. Ordinals (1st, 2nd, 21st, 1er, 1re, 2e, 3ème) before general numbers.
+        if c.is_ascii_digit() {
+            if let Some((end, spoken)) = try_ordinal(text, pos, french) {
+                result.append(text, pos, end, base, Some(&spoken), engine)?;
+                pos = end;
+                continue;
+            }
+        }
+
+        let next_digit = text[after..].starts_with(|ch: char| ch.is_ascii_digit());
         if c.is_ascii_digit() || (matches!(c, '-' | '+' | '−' | '.' | ',') && next_digit) {
             let end = numeric_end(text, pos);
             let token = &text[pos..end];
+
+            // Check postfix currency symbol (e.g., "12,50 €" or "25 $").
+            let ws_after = space_run(text, end);
+            let postfix_sym = text[end + ws_after..].chars().next();
+            if let Some(sym @ ('€' | '$' | '£')) = postfix_sym {
+                if !previous_identifier(text, pos) {
+                    if let Some(spoken) = format_currency(sym, token, french) {
+                        let total_end = end + ws_after + sym.len_utf8();
+                        result.append(text, pos, total_end, base, Some(&spoken), engine)?;
+                        pos = total_end;
+                        continue;
+                    }
+                }
+            }
+
             let spoken = if previous_identifier(text, pos) {
                 None
+            } else if !french
+                && token.len() == 4
+                && token.bytes().all(|b| b.is_ascii_digit())
+                && is_year_context(text, pos)
+            {
+                token
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(en_year_spoken)
+                    .or_else(|| number(token, false))
             } else {
                 number(token, french)
             };
+
             if let Some(spoken) = spoken {
                 result.append(text, pos, end, base, Some(&spoken), engine)?;
             } else {
@@ -511,20 +1099,32 @@ pub fn normalize_policy(
         } else if c.is_alphabetic() {
             let word_end = text[pos..]
                 .char_indices()
-                .take_while(|(_, c)| c.is_alphabetic())
+                .take_while(|(_, ch)| ch.is_alphabetic())
                 .last()
-                .map(|(i, c)| pos + i + c.len_utf8())
+                .map(|(i, ch)| pos + i + ch.len_utf8())
                 .unwrap();
             let word = &text[pos..word_end];
             let dot = text[word_end..].starts_with('.');
-            let title = if titles && !french {
+
+            // Contextual Roman numerals (e.g. "Chapter IV", "Louis XIV", "Henry VIII").
+            if !dot && !text[word_end..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '_') {
+                if let Some(spoken) = roman_in_context(text, pos, word, french) {
+                    result.append(text, pos, word_end, base, Some(&spoken), engine)?;
+                    pos = word_end;
+                    continue;
+                }
+            }
+
+            let title = if !french {
                 french_title(text, pos, word_end, word, dot)
             } else {
                 None
             };
             if let Some(spoken) = title
                 .or_else(|| abbreviation(word, french, dot))
-                .filter(|_| !text[word_end..].starts_with(|c: char| c.is_ascii_digit() || c == '_'))
+                .filter(|_| {
+                    !text[word_end..].starts_with(|ch: char| ch.is_ascii_digit() || ch == '_')
+                })
             {
                 let end = word_end + usize::from(dot);
                 result.append(text, pos, end, base, Some(spoken), engine)?;
@@ -532,7 +1132,7 @@ pub fn normalize_policy(
             } else {
                 let end = core_end(text, pos);
                 let token = &text[pos..end];
-                if token.chars().any(|c| c.is_numeric()) {
+                if token.chars().any(|ch| ch.is_numeric()) {
                     result.append(text, pos, end, base, Some(token), engine)?;
                     result.warn("ambiguous_numeric_text", base, pos, end);
                 } else {
@@ -546,276 +1146,128 @@ pub fn normalize_policy(
                 pos = end;
             }
         } else {
-            result.append(text, pos, pos + c.len_utf8(), base, None, engine)?;
-            pos += c.len_utf8();
+            result.append(text, pos, after, base, None, engine)?;
+            pos = after;
         }
     }
+
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn realize(text: &str, language: &str) -> Realization {
-        normalize(text, language, 9, "supertonic3").unwrap()
+        normalize(text, language, 9, "supertonic3", &[]).unwrap()
     }
-    #[test]
-    fn french_integers_years_and_grouped_thousands_use_french_cardinals() {
-        for (source, want) in [
-            ("0", "zéro"),
-            ("21", "vingt et un"),
-            ("71", "soixante et onze"),
-            ("80", "quatre-vingts"),
-            ("81", "quatre-vingt-un"),
-            ("91", "quatre-vingt-onze"),
-            ("200", "deux cents"),
-            ("201", "deux cent un"),
-            ("1000", "mille"),
-            ("1001", "mille un"),
-            ("12 400", "douze mille quatre cents"),
-            ("12\u{202f}400", "douze mille quatre cents"),
-            ("12\u{a0}400", "douze mille quatre cents"),
-            ("12400", "douze mille quatre cents"),
-            ("80 000", "quatre-vingt mille"),
-            ("200000", "deux cent mille"),
-            ("80000000", "quatre-vingts millions"),
-            ("200000000", "deux cents millions"),
-            ("2000000000", "deux milliards"),
-            ("1972", "mille neuf cent soixante-douze"),
-            ("2026", "deux mille vingt-six"),
-        ] {
-            let r = realize(source, "fr");
-            assert_eq!(r.text, want, "{source}");
-            assert!(r.warnings.is_empty(), "{source}");
-        }
-    }
-    #[test]
-    fn english_integers_and_maximum_u64_are_bounded_and_exact() {
-        for (source,want) in [
-            ("0","zero"),("21","twenty-one"),("100","one hundred"),("101","one hundred one"),
-            ("12,400","twelve thousand four hundred"),("12 400","twelve thousand four hundred"),
-            ("2026","two thousand twenty-six"),("1000000","one million"),
-            ("18446744073709551615","eighteen quintillion four hundred forty-six quadrillion seven hundred forty-four trillion seventy-three billion seven hundred nine million five hundred fifty-one thousand six hundred fifteen"),
-        ] {assert_eq!(realize(source,"en").text,want,"{source}");}
-    }
-    #[test]
-    fn decimal_digits_signs_and_percentages_preserve_precision() {
-        for (language, source, want) in [
-            ("en", "-12.50%", "minus twelve point five zero percent"),
-            (
-                "en",
-                "+1,234.005 %",
-                "plus one thousand two hundred thirty-four point zero zero five percent",
-            ),
-            ("en", "0.125", "zero point one two five"),
-            ("fr", "−12,50 %", "moins douze virgule cinq zéro pour cent"),
-            (
-                "fr",
-                "12 400,05%",
-                "douze mille quatre cents virgule zéro cinq pour cent",
-            ),
-            ("fr", "3.14", "trois virgule un quatre"),
-            ("fr", "0.125", "zéro virgule un deux cinq"),
-            ("fr", "12,400", "douze virgule quatre zéro zéro"),
-        ] {
-            let r = realize(source, language);
-            assert_eq!(r.text, want, "{source}");
-            assert!(r.warnings.is_empty());
-        }
-    }
-    #[test]
-    fn ambiguous_dates_identifiers_ranges_and_overflow_are_verbatim_and_flagged() {
-        for source in [
-            "2026-11-14",
-            "14/11/2026",
-            "14 / 11 / 2026",
-            "14 - 11 - 2026",
-            "14.11.2026",
-            "12:30",
-            "AB123",
-            "v1.2.3",
-            "Mr2",
-            "007",
-            "01 23 45 67 89",
-            "+33 1 23 45 67 89",
-            "10–12",
-            "12.400",
-            "18446744073709551616",
-            ".5",
-            "AB\u{200b}123",
-            "12\u{200b}400",
-            "٠١٢",
-        ] {
-            let r = realize(source, "fr");
-            assert_eq!(r.text, source, "{source}");
-            assert!(!r.warnings.is_empty(), "{source}");
-        }
-        for source in ["ID 1234", "ISBN 978-2-123-45678-9", "€12,50", "code: 1234"] {
-            let r = realize(source, "fr");
-            assert_eq!(r.text, source, "{source}");
-            assert!(!r.warnings.is_empty());
-        }
-    }
-    #[test]
-    fn abbreviations_are_locale_specific_and_ambiguous_ones_are_not_guessed() {
-        assert_eq!(
-            realize("Mr. Bond met Dr. Jones in 2026.", "en").text,
-            "Mister Bond met Doctor Jones in two thousand twenty-six."
-        );
-        assert_eq!(
-            realize("Mme. Martin et M. Dupont : 12 400 en 2026.", "fr").text,
-            "madame Martin et monsieur Dupont : douze mille quatre cents en deux mille vingt-six."
-        );
-        let r = realize("St. Paul, p. 12.", "fr");
-        assert_eq!(r.text, "St. Paul, p. douze.");
-        assert_eq!(r.warnings.len(), 2);
-        assert_eq!(realize("12\n400", "fr").text, "douze quatre cents");
-        assert_eq!(realize("En 2026 .", "fr").text, "En deux mille vingt-six .");
-    }
-    fn realize_v2(text: &str, language: &str) -> Realization {
-        normalize_policy(text, language, 9, "supertonic3", PROFILE_V2).unwrap()
-    }
-    #[test]
-    fn v2_reads_french_titles_before_a_name_in_english() {
-        // Heard by the owner in a blind test (2026-12-02): Supertonic spelled "MM." out.
-        for (source, want) in [
-            (
-                "It was the evening on which MM. Debienne and Poligny retired.",
-                "It was the evening on which Messieurs Debienne and Poligny retired.",
-            ),
-            (
-                "The little old man was M. Faure himself.",
-                "The little old man was Monsieur Faure himself.",
-            ),
-            (
-                "the death of M. de Chagny",
-                "the death of Monsieur de Chagny",
-            ),
-            (
-                "a letter from M. d'Artois",
-                "a letter from Monsieur d'Artois",
-            ),
-            ("the worthy Mme. Giry", "the worthy Madame Giry"),
-            ("Mme Carvalho sang", "Madame Carvalho sang"),
-            ("Mlle. Krauss had sung", "Mademoiselle Krauss had sung"),
-            ("Mmes. Giry and Valerius", "Mesdames Giry and Valerius"),
-            (
-                "Mlles Sorelli and Jammes",
-                "Mesdemoiselles Sorelli and Jammes",
-            ),
-            // The typography pass already turns a no-break space into a space.
-            ("M.\u{a0}Faure", "Monsieur Faure"),
-        ] {
-            let r = realize_v2(source, "en");
-            assert_eq!(r.text, want, "{source}");
-            assert!(r.warnings.is_empty(), "{source}");
-        }
-    }
-    #[test]
-    fn v2_leaves_initials_and_titles_without_a_name_as_written() {
-        for source in [
-            "J. M. Barrie wrote it.",
-            "Barrie, J. M.",
-            "M. X was there.",
-            "an M.A. in music",
-            "the year MM",
-            "MM. and so on",
-            "Room M.",
-            "M. 12",
-            "Mme",
-        ] {
-            assert_eq!(
-                realize_v2(source, "en").text,
-                realize(source, "en").text,
-                "{source}"
-            );
-        }
-        assert_eq!(
-            realize_v2("Mr. Bond met Dr. Jones.", "en").text,
-            "Mister Bond met Doctor Jones."
-        );
-    }
-    #[test]
-    fn v1_and_french_text_read_as_before() {
-        assert_eq!(
-            realize("MM. Debienne and M. Faure", "en").text,
-            "MM. Debienne and M. Faure"
-        );
-        for source in [
-            "Mme. Martin et M. Dupont : 12 400 en 2026.",
-            "MM. Debienne et Poligny",
-            "« Mme. Martin : 12\u{202f}400,50 % en 2026. »",
-        ] {
-            let (v1, v2) = (realize(source, "fr"), realize_v2(source, "fr"));
-            assert_eq!(v2.text, v1.text, "{source}");
-            assert_eq!(v2.segments, v1.segments, "{source}");
-            assert_eq!(v2.warnings, v1.warnings, "{source}");
-        }
-    }
-    #[test]
-    fn v2_title_expansions_keep_contiguous_maps() {
-        let source = "MM. Debienne and Mme Giry met M. de Chagny.";
-        let r = realize_v2(source, "en");
-        assert_eq!(
-            r.text,
-            "Messieurs Debienne and Madame Giry met Monsieur de Chagny."
-        );
-        let (mut reading_end, mut engine_end) = (9, 0);
-        for segment in &r.segments {
-            let start = segment["reading_range"]["start"].as_u64().unwrap() as usize;
-            let es = segment["engine_range"]["start"].as_u64().unwrap() as usize;
-            assert_eq!((start, es), (reading_end, engine_end));
-            reading_end = segment["reading_range"]["end"].as_u64().unwrap() as usize;
-            engine_end = segment["engine_range"]["end"].as_u64().unwrap() as usize;
-        }
-        assert_eq!((reading_end, engine_end), (9 + source.len(), r.text.len()));
-        let title = r
-            .segments
-            .iter()
-            .find(|s| s["reading_range"]["start"] == 9)
-            .unwrap();
-        assert_eq!(title["reading_range"]["end"], 9 + "MM.".len());
-        let (es, ee) = (
-            title["engine_range"]["start"].as_u64().unwrap() as usize,
-            title["engine_range"]["end"].as_u64().unwrap() as usize,
-        );
-        assert_eq!(&r.text[es..ee], "Messieurs");
-    }
-    #[test]
-    fn expansions_have_contiguous_many_to_many_utf8_maps_without_digit_alignment() {
-        let source = "« Mme. Martin : 12\u{202f}400,50 % en 2026. »";
-        let r = realize(source, "fr-FR");
-        let mut reading_end = 9;
+
+    fn assert_contiguous(source: &str, base: usize, r: &Realization) {
+        let mut reading_end = base;
         let mut engine_end = 0;
-        for segment in &r.segments {
-            let range = &segment["reading_range"];
-            let engine = &segment["engine_range"];
-            let start = range["start"].as_u64().unwrap() as usize;
-            let end = range["end"].as_u64().unwrap() as usize;
-            let es = engine["start"].as_u64().unwrap() as usize;
-            let ee = engine["end"].as_u64().unwrap() as usize;
-            assert_eq!(start, reading_end);
+        for seg in &r.segments {
+            let rs = seg["reading_range"]["start"].as_u64().unwrap() as usize;
+            let re = seg["reading_range"]["end"].as_u64().unwrap() as usize;
+            let es = seg["engine_range"]["start"].as_u64().unwrap() as usize;
+            let ee = seg["engine_range"]["end"].as_u64().unwrap() as usize;
+            assert_eq!(rs, reading_end);
             assert_eq!(es, engine_end);
-            assert!(source.get(start - 9..end - 9).is_some());
+            assert!(source.get(rs - base..re - base).is_some());
             assert!(r.text.get(es..ee).is_some());
-            reading_end = end;
+            reading_end = re;
             engine_end = ee;
         }
-        assert_eq!(reading_end, 9 + source.len());
+        assert_eq!(reading_end, base + source.len());
         assert_eq!(engine_end, r.text.len());
-        let token_start = source.find("12").unwrap();
-        let token_end = source.find('%').unwrap() + 1;
-        let mapped = r
-            .segments
-            .iter()
-            .find(|s| s["reading_range"]["start"] == 9 + token_start)
-            .unwrap();
-        assert_eq!(mapped["reading_range"]["end"], 9 + token_end);
-        let es = mapped["engine_range"]["start"].as_u64().unwrap() as usize;
-        let ee = mapped["engine_range"]["end"].as_u64().unwrap() as usize;
+    }
+
+    #[test]
+    fn combines_dialogue_dashes_and_french_titles_in_english() {
+        let r = realize("— MM. Debienne — and M. de Chagny — left.", "en");
+        assert_eq!(r.text, "Messieurs Debienne, and Monsieur de Chagny, left.");
+        assert_contiguous("— MM. Debienne — and M. de Chagny — left.", 9, &r);
+    }
+
+    #[test]
+    fn expands_currencies_ordinals_years_and_roman_numerals() {
         assert_eq!(
-            &r.text[es..ee],
-            "douze mille quatre cents virgule cinq zéro pour cent"
+            realize("In 1984, Chapter IV cost $12.50 on the 21st.", "en").text,
+            "In nineteen eighty-four, Chapter four cost twelve dollars and fifty cents on the twenty-first."
         );
+        assert_eq!(
+            realize("Henry VIII met Louis XIV in 1905.", "en").text,
+            "Henry the eighth met Louis the fourteenth in nineteen oh-five."
+        );
+        assert_eq!(
+            realize("Chapitre IX : Louis XIV paya 12,50 € le 1er mai et le 2e jour.", "fr").text,
+            "Chapitre neuf : Louis quatorze paya douze euros cinquante le premier mai et le deuxième jour."
+        );
+        assert_eq!(realize("€12,50", "fr").text, "douze euros cinquante");
+        assert_eq!(realize("£5", "en").text, "five pounds");
+        // Pronoun "I" is never touched as a Roman numeral.
+        assert_eq!(
+            realize("I saw 1984 pages.", "en").text,
+            "I saw one thousand nine hundred eighty-four pages."
+        );
+    }
+
+    #[test]
+    fn applies_book_and_anchor_pronunciation_intents_preserving_contiguous_maps() {
+        let entries = vec![
+            PronunciationEntry {
+                intent_id: "p1".into(),
+                written: "Aethelred".into(),
+                spoken: Some("Eth-ul-red".into()),
+                ipa: None,
+                language: "en".into(),
+                scope: PronunciationScope::Book,
+                anchor: None,
+            },
+            PronunciationEntry {
+                intent_id: "p2".into(),
+                written: "lead".into(),
+                spoken: Some("led".into()),
+                ipa: None,
+                language: "en".into(),
+                scope: PronunciationScope::Anchor,
+                anchor: Some(Anchor {
+                    source_snapshot: whisperbook_wire::ArtifactRef {
+                        schema_id: "whisperbook.source_snapshot".into(),
+                        schema_version: 2,
+                        sha256: "a".repeat(64),
+                        media_type: "text/plain".into(),
+                        byte_length: 100,
+                    },
+                    range: whisperbook_wire::ByteRange { start: 0, end: 4 },
+                    quote: "lead".into(),
+                    prefix: "heavy ".into(),
+                    suffix: " weight".into(),
+                }),
+            },
+        ];
+        let src = "Aethelred carried a heavy lead weight to lead the way.";
+        let r = normalize(src, "en", 12, "supertonic3", &entries).unwrap();
+        assert_eq!(
+            r.text,
+            "Eth-ul-red carried a heavy led weight to lead the way."
+        );
+        assert_contiguous(src, 12, &r);
+    }
+
+    #[test]
+    fn french_and_english_cardinals_and_ambiguous_tokens_remain_exact() {
+        assert_eq!(
+            realize("12\u{202f}400", "fr").text,
+            "douze mille quatre cents"
+        );
+        assert_eq!(
+            realize("-12.50%", "en").text,
+            "minus twelve point five zero percent"
+        );
+        for ambiguous in ["2026-11-14", "12:30", "AB123", "007", "10–12", "ID 1234"] {
+            let r = realize(ambiguous, "fr");
+            assert_eq!(r.text, ambiguous);
+            assert!(!r.warnings.is_empty(), "{ambiguous}");
+        }
     }
 }

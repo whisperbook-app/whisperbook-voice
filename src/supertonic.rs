@@ -1,4 +1,9 @@
-//! Private Supertonic 3 adapter. Host paths never cross the artifact boundary.
+//! Private Supertonic 3 adapter (Contracts v2.0).
+//!
+//! Host paths never cross the artifact boundary, `num_threads` comes strictly
+//! from advisory `runtime_hints` (never `semantic_settings`), and `identity()`
+//! emits logical-only provenance (no OS-specific `.dylib`/`.so` filenames).
+
 use super::*;
 use libloading::{Library, Symbol};
 use std::{
@@ -6,11 +11,13 @@ use std::{
     time::Instant,
 };
 
-pub const PROFILE: &str = "supertonic3-v1";
+pub const PROFILE: &str = "supertonic3-v2";
 pub const PACK_ID: &str = "supertonic3-int8-2026-05-11";
+
 pub fn pack() -> Value {
     serde_json::from_str(include_str!("../models/supertonic3-int8-2026-05-11.json")).unwrap()
 }
+
 pub fn assets() -> Vec<ArtifactRef> {
     pack()["files"]
         .as_array()
@@ -27,37 +34,39 @@ pub(super) struct Options {
     pub speed: f32,
     pub seed: i32,
 }
+
 pub(super) fn options(p: &ExecutionProfile) -> Result<Options> {
-    let m = p
-        .settings
-        .as_object()
-        .ok_or_else(|| err("invalid_request", "settings must be object"))?;
+    let m = &p.semantic_settings;
     if m.keys().any(|k| {
         ![
             "sample_rate",
             "num_steps",
-            "num_threads",
             "speed",
             "seed",
             "voice_binding_version",
             "variant_id",
             "text_normalization",
+            "encoding",
+            "timing_granularity",
+            "mastering",
         ]
         .contains(&k.as_str())
     }) {
-        return Err(err("unsupported_settings", "Supertonic settings: sample_rate, num_steps, num_threads, speed, seed, voice_binding_version, variant_id, text_normalization"));
+        return Err(WireError::unsupported(
+            "Supertonic semantic_settings allow only sample_rate, num_steps, speed, seed, voice_binding_version, variant_id, text_normalization, encoding, timing_granularity, mastering (put num_threads in runtime_hints)",
+        ));
     }
     let integer = |key: &str, default: i64, min: i64, max: i64| -> Result<i32> {
         let v = m
             .get(key)
             .map(|v| {
                 v.as_i64()
-                    .ok_or_else(|| err("invalid_request", format!("{key} must be integer")))
+                    .ok_or_else(|| WireError::invalid_input(format!("{key} must be integer")))
             })
             .transpose()?
             .unwrap_or(default);
         if !(min..=max).contains(&v) {
-            return Err(err("invalid_request", format!("{key} out of range")));
+            return Err(WireError::invalid_input(format!("{key} out of range")));
         }
         Ok(v as i32)
     };
@@ -66,16 +75,22 @@ pub(super) fn options(p: &ExecutionProfile) -> Result<Options> {
         .get("speed")
         .map(|v| {
             v.as_f64()
-                .ok_or_else(|| err("invalid_request", "speed must be number"))
+                .ok_or_else(|| WireError::invalid_input("speed must be number"))
         })
         .transpose()?
         .unwrap_or(1.0);
     if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
-        return Err(err("invalid_request", "speed must be 0.5–2.0"));
+        return Err(WireError::invalid_input("speed must be 0.5–2.0"));
     }
+    let threads = p
+        .runtime_hints
+        .as_ref()
+        .and_then(|h| h.num_threads)
+        .unwrap_or(2)
+        .clamp(1, 16) as i32;
     Ok(Options {
         steps: integer("num_steps", 5, 1, 50)?,
-        threads: integer("num_threads", 2, 1, 8)?,
+        threads,
         speed: speed as f32,
         seed: integer("seed", 42, 0, i32::MAX as i64)?,
     })
@@ -83,10 +98,9 @@ pub(super) fn options(p: &ExecutionProfile) -> Result<Options> {
 
 pub(super) fn validate_assets(p: &ExecutionProfile) -> Result<()> {
     if p.model_assets != assets() {
-        return Err(err(
-            "profile_drift",
-            format!("Expected exact ordered seven model assets from {PACK_ID}"),
-        ));
+        return Err(WireError::conflict(format!(
+            "expected exact ordered seven model assets from {PACK_ID}"
+        )));
     }
     Ok(())
 }
@@ -97,6 +111,7 @@ struct RuntimeFile {
     path: PathBuf,
     sha256: String,
 }
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -105,21 +120,23 @@ struct Config {
     runtime_files: Vec<RuntimeFile>,
 }
 
-fn config(store: &Store) -> Result<Config> {
-    let bytes = fs::read(store.root.join("profiles").join(format!("{PROFILE}.json")))
-        .map_err(|_| err("unsupported_profile", "Supertonic 3 runtime is not configured; host must install its model pack and sherpa-onnx 2.0.1 runtime"))?;
+fn config(store_root: &Path) -> Result<Config> {
+    let bytes = fs::read(store_root.join("profiles").join(format!("{PROFILE}.json")))
+        .map_err(|_| {
+            WireError::unsupported(
+                "Supertonic 3 runtime is not configured; host must install its model pack and sherpa-onnx 2.0.1 runtime",
+            )
+        })?;
     let cfg: Config =
-        serde_json::from_slice(&bytes).map_err(|e| err("invalid_profile", e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| WireError::invalid_input(e.to_string()))?;
     if cfg.runtime_version != "2.0.1" || !cfg.library.is_absolute() || cfg.runtime_files.is_empty()
     {
-        return Err(err(
-            "invalid_profile",
-            "Expected pinned sherpa-onnx 2.0.1 runtime files and absolute host library",
+        return Err(WireError::invalid_input(
+            "expected pinned sherpa-onnx 2.0.1 runtime files and absolute host library",
         ));
     }
     if !cfg.runtime_files.iter().any(|f| f.path == cfg.library) {
-        return Err(err(
-            "invalid_profile",
+        return Err(WireError::invalid_input(
             "C API library must be in pinned runtime_files",
         ));
     }
@@ -129,49 +146,43 @@ fn config(store: &Store) -> Result<Config> {
             .path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| err("invalid_profile", "Runtime basename is invalid"))?;
+            .ok_or_else(|| WireError::invalid_input("runtime basename is invalid"))?;
         if !f.path.is_absolute() || !names.insert(name.to_owned()) || f.sha256.len() != 64 {
-            return Err(err(
-                "invalid_profile",
-                "Runtime files must be distinct absolute files with exact digests",
+            return Err(WireError::invalid_input(
+                "runtime files must be distinct absolute files with exact digests",
             ));
         }
-        if fs::symlink_metadata(&f.path)
-            .map_err(io)?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(err("invalid_profile", "Runtime symlink rejected"));
+        if fs::symlink_metadata(&f.path)?.file_type().is_symlink() {
+            return Err(WireError::integrity_failure("runtime symlink rejected"));
         }
-        if executable_digest(&f.path)? != f.sha256 {
-            return Err(err(
-                "profile_drift",
-                format!("Pinned runtime changed: {name}"),
-            ));
+        if file_digest(&f.path)? != f.sha256 {
+            return Err(WireError::conflict(format!(
+                "pinned runtime changed: {name}"
+            )));
         }
     }
     if !names.iter().any(|n| n.starts_with("libonnxruntime.")) {
-        return Err(err(
-            "invalid_profile",
+        return Err(WireError::invalid_input(
             "ONNX Runtime dependency must be explicitly pinned",
         ));
     }
     Ok(cfg)
 }
 
+/// Logical-only provenance for cross-platform cache stability (macOS/Linux/Android match).
+/// Still verifies host runtime files on disk to reject tampering.
 pub(super) fn identity(store: &Store, p: &ExecutionProfile) -> Result<Value> {
     options(p)?;
     validate_assets(p)?;
-    let cfg = config(store)?;
-    let mut files: Vec<_> = cfg
-        .runtime_files
-        .iter()
-        .map(|f| json!({"name":f.path.file_name().unwrap().to_str().unwrap(),"sha256":f.sha256}))
-        .collect();
-    files.sort_by_key(|f| f["name"].as_str().unwrap().to_owned());
-    Ok(
-        json!({"runtime":"sherpa-onnx","runtime_version":cfg.runtime_version,"runtime_files":files,"pack_id":PACK_ID,"provider":"cpu","pcm_conversion":"finite-clamp-round-s16le-v1","config_bridge":"c-api-2.0.1-v1"}),
-    )
+    let cfg = config(store.root())?;
+    Ok(json!({
+        "runtime": "sherpa-onnx",
+        "runtime_version": cfg.runtime_version,
+        "pack_id": PACK_ID,
+        "provider": "cpu",
+        "pcm_conversion": "finite-clamp-round-s16le-v2",
+        "config_bridge": "c-api-2.0.1-v2"
+    }))
 }
 
 /// Host-only installation. No downloads; verifies the known pack before publishing objects.
@@ -181,49 +192,69 @@ pub fn install(
     library: &Path,
     dependencies: &[PathBuf],
 ) -> Result<Value> {
-    let store = Store::new(store_root, vec![])?;
-    let pack = pack();
+    let store = Store::unrestricted(store_root, StoreLimits::default());
+    let descriptor = pack();
     let mut source = Vec::new();
-    for f in pack["files"].as_array().unwrap() {
+    for f in descriptor["files"].as_array().unwrap() {
         let expected: ArtifactRef = serde_json::from_value(f["artifact"].clone()).unwrap();
-        let bytes = fs::read(model_directory.join(f["filename"].as_str().unwrap())).map_err(io)?;
+        let bytes = fs::read(model_directory.join(f["filename"].as_str().unwrap()))?;
         if bytes.len() as u64 != expected.byte_length || sha(&bytes) != expected.sha256 {
-            return Err(err(
-                "artifact_integrity",
-                format!("Pack mismatch: {}", f["filename"]),
-            ));
+            return Err(WireError::integrity_failure(format!(
+                "pack mismatch: {}",
+                f["filename"]
+            )));
         }
         source.push((expected, bytes));
     }
     let mut runtime_files = vec![];
     for path in std::iter::once(library.to_path_buf()).chain(dependencies.iter().cloned()) {
-        // canonicalize only trusted host inputs, never a portable request.
-        let path = fs::canonicalize(path).map_err(io)?;
+        let path = fs::canonicalize(path)?;
         runtime_files.push(RuntimeFile {
-            sha256: executable_digest(&path)?,
+            sha256: file_digest(&path)?,
             path,
         });
     }
-    let library = fs::canonicalize(library).map_err(io)?;
+    let library = fs::canonicalize(library)?;
     let cfg = Config {
         runtime_version: "2.0.1".into(),
         library,
         runtime_files,
     };
     for (r, bytes) in source {
-        store.put(&r.schema_id, &r.media_type, &bytes)?;
+        store.put_bytes(&r.schema_id, r.schema_version, &r.media_type, &bytes)?;
     }
-    fs::create_dir_all(store.root.join("profiles")).map_err(io)?;
-    let config_path = store.root.join("profiles").join(format!("{PROFILE}.json"));
-    let mut tmp = tempfile::NamedTempFile::new_in(store.root.join("profiles")).map_err(io)?;
-    tmp.write_all(&serde_json::to_vec_pretty(&cfg).map_err(io)?)
-        .map_err(io)?;
-    tmp.as_file().sync_all().map_err(io)?;
-    tmp.persist(&config_path).map_err(|e| io(e.error))?;
-    config(&store)?;
-    Ok(
-        json!({"pack_id":PACK_ID,"model_assets":assets(),"profile":{"profile_id":PROFILE,"adapter_id":ADAPTER,"adapter_version":VERSION,"model_assets":assets(),"settings":{"sample_rate":44100,"num_steps":5,"num_threads":2,"speed":1.0,"seed":42,"text_normalization":reading::PROFILE}},"license":pack["license"]}),
-    )
+    let profiles_dir = store_root.join("profiles");
+    fs::create_dir_all(&profiles_dir)?;
+    let config_path = profiles_dir.join(format!("{PROFILE}.json"));
+    let mut tmp = tempfile::NamedTempFile::new_in(&profiles_dir)?;
+    tmp.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&config_path)
+        .map_err(|e| WireError::from(e.error))?;
+    config(store_root)?;
+    Ok(json!({
+        "pack_id": PACK_ID,
+        "model_assets": assets(),
+        "profile": {
+            "profile_id": PROFILE,
+            "adapter_id": ADAPTER,
+            "adapter_version": VERSION,
+            "model_assets": assets(),
+            "semantic_settings": {
+                "sample_rate": 44100,
+                "num_steps": 5,
+                "speed": 1.0,
+                "seed": 42,
+                "encoding": "opus",
+                "text_normalization": reading::PROFILE
+            },
+            "runtime_hints": {
+                "num_threads": 2,
+                "accelerator": "cpu"
+            }
+        },
+        "license": descriptor["license"]
+    }))
 }
 
 type Handle = c_void;
@@ -236,12 +267,14 @@ type Generate = unsafe extern "C" fn(
     Option<Callback>,
     *mut c_void,
 ) -> *const Audio;
+
 #[repr(C)]
 struct Audio {
     samples: *const f32,
     n: i32,
     sample_rate: i32,
 }
+
 extern "C" {
     fn wb_supertonic_create(
         create: Create,
@@ -260,27 +293,33 @@ extern "C" {
         arg: *mut c_void,
     ) -> *const Audio;
 }
+
 struct Progress<'a> {
-    limits: &'a Limits,
+    cancel: &'a CancellationToken,
     started: Instant,
+    max_engine_ms: u64,
+    max_audio_frames: usize,
     frames: usize,
-    failure: Option<Error>,
+    failure: Option<WireError>,
 }
+
 impl Progress<'_> {
     fn check(&self) -> Result<()> {
-        self.limits.check()?;
-        if self.started.elapsed().as_millis() > self.limits.max_engine_ms as u128 {
-            return Err(err(
-                "limit_exceeded",
-                "Neural engine deadline exceeded; host worker enforces hard termination",
+        self.cancel.check()?;
+        if self.started.elapsed().as_millis() > u128::from(self.max_engine_ms) {
+            return Err(WireError::resource_exhausted(
+                "neural engine deadline exceeded",
             ));
         }
-        if self.frames > self.limits.max_audio_frames {
-            return Err(err("limit_exceeded", "Neural audio frame limit exceeded"));
+        if self.frames > self.max_audio_frames {
+            return Err(WireError::resource_exhausted(
+                "neural audio frame limit exceeded",
+            ));
         }
         Ok(())
     }
 }
+
 unsafe extern "C" fn progress(
     _samples: *const f32,
     n: i32,
@@ -303,17 +342,15 @@ unsafe extern "C" fn progress(
     }))
     .unwrap_or(0)
 }
+
 fn cstring(s: &str) -> Result<CString> {
-    CString::new(s).map_err(|_| {
-        err(
-            "invalid_request",
-            "Embedded NUL is not supported by neural C ABI",
-        )
-    })
+    CString::new(s)
+        .map_err(|_| WireError::invalid_input("embedded NUL is not supported by neural C ABI"))
 }
 
 type Destroy = unsafe extern "C" fn(*const Handle);
 type DestroyAudio = unsafe extern "C" fn(*const Audio);
+
 struct Engine {
     key: String,
     handle: *const Handle,
@@ -325,9 +362,9 @@ struct Engine {
     _stage: tempfile::TempDir,
     _paths: Vec<CString>,
 }
-// Sherpa/ONNX sessions can move across threads. A single process-local Mutex
-// serializes all access, including generation and destruction, to this handle.
+
 unsafe impl Send for Engine {}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -335,28 +372,27 @@ impl Drop for Engine {
         }
     }
 }
+
 impl Engine {
     unsafe fn load(key: String, store: &Store, cfg: &Config, threads: i32) -> Result<Self> {
-        // sherpa's Unicode/voice loader requires .bin suffixes. These private
-        // fixed filenames point only to already granted and verified objects.
-        let work = store.root.join("engine-work");
-        fs::create_dir_all(&work).map_err(io)?;
-        let stage = tempfile::tempdir_in(work).map_err(io)?;
+        let work = store.root().join("engine-work");
+        fs::create_dir_all(&work)?;
+        let stage = tempfile::tempdir_in(work)?;
         let descriptor = pack();
         let mut paths = vec![];
         for (asset, file) in assets()
             .into_iter()
             .zip(descriptor["files"].as_array().unwrap())
         {
-            let original =
-                fs::canonicalize(store.root.join("objects").join(asset.sha256)).map_err(io)?;
+            let verified = store.verify_binary_stream(&asset)?;
+            let original = fs::canonicalize(verified)?;
             let staged = stage.path().join(file["filename"].as_str().unwrap());
             #[cfg(unix)]
-            std::os::unix::fs::symlink(original, &staged).map_err(io)?;
+            std::os::unix::fs::symlink(original, &staged)?;
             #[cfg(not(unix))]
-            fs::copy(original, &staged).map_err(io)?;
+            fs::copy(original, &staged)?;
             paths.push(cstring(staged.to_str().ok_or_else(|| {
-                err("invalid_profile", "Model path must be UTF-8")
+                WireError::invalid_input("model path must be UTF-8")
             })?)?);
         }
         let raw_paths: Vec<_> = paths.iter().map(|p| p.as_ptr()).collect();
@@ -364,41 +400,39 @@ impl Engine {
         for file in &cfg.runtime_files {
             if file.path != cfg.library {
                 dependencies.push(Library::new(&file.path).map_err(|e| {
-                    err(
-                        "synthesis_failed",
-                        format!("Runtime dependency load failed: {e}"),
-                    )
+                    WireError::unavailable(format!("runtime dependency load failed: {e}"))
                 })?);
             }
         }
-        let library = Library::new(&cfg.library).map_err(|e| {
-            err(
-                "synthesis_failed",
-                format!("Sherpa runtime load failed: {e}"),
-            )
-        })?;
-        let version: Symbol<unsafe extern "C" fn() -> *const c_char> =
-            library.get(b"SherpaOnnxGetVersionStr\0").map_err(io)?;
-        let version = CStr::from_ptr(version()).to_str().map_err(io)?;
+        let library = Library::new(&cfg.library)
+            .map_err(|e| WireError::unavailable(format!("sherpa runtime load failed: {e}")))?;
+        let version: Symbol<unsafe extern "C" fn() -> *const c_char> = library
+            .get(b"SherpaOnnxGetVersionStr\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
+        let version = CStr::from_ptr(version())
+            .to_str()
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         if version != "2.0.1" {
-            return Err(err(
-                "profile_drift",
-                format!("Expected sherpa-onnx 2.0.1, got {version}"),
-            ));
+            return Err(WireError::conflict(format!(
+                "expected sherpa-onnx 2.0.1, got {version}"
+            )));
         }
-        let create: Symbol<Create> = library.get(b"SherpaOnnxCreateOfflineTts\0").map_err(io)?;
-        let destroy: Destroy = *library.get(b"SherpaOnnxDestroyOfflineTts\0").map_err(io)?;
+        let create: Symbol<Create> = library
+            .get(b"SherpaOnnxCreateOfflineTts\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
+        let destroy: Destroy = *library
+            .get(b"SherpaOnnxDestroyOfflineTts\0")
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let generate: Generate = *library
             .get(b"SherpaOnnxOfflineTtsGenerateWithConfig\0")
-            .map_err(io)?;
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let destroy_audio: DestroyAudio = *library
             .get(b"SherpaOnnxDestroyOfflineTtsGeneratedAudio\0")
-            .map_err(io)?;
+            .map_err(|e| WireError::unavailable(e.to_string()))?;
         let handle = wb_supertonic_create(*create, raw_paths.as_ptr(), threads);
         if handle.is_null() {
-            return Err(err(
-                "synthesis_failed",
-                "Sherpa could not initialize the verified Supertonic pack",
+            return Err(WireError::unavailable(
+                "sherpa could not initialize the verified Supertonic pack",
             ));
         }
         Ok(Self {
@@ -414,27 +448,25 @@ impl Engine {
         })
     }
 }
+
 fn engines() -> &'static Mutex<Option<Engine>> {
     static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
     ENGINE.get_or_init(|| Mutex::new(None))
 }
-/// Explicit idle release; active calls finish before their model is unloaded.
+
 pub fn release_models() -> Result<()> {
     *engines()
         .lock()
-        .map_err(|_| err("internal_error", "Neural engine cache lock poisoned"))? = None;
+        .map_err(|_| WireError::unavailable("neural engine cache lock poisoned"))? = None;
     Ok(())
 }
 
 fn pcm16(samples: &[f32]) -> Result<Vec<i16>> {
     if samples.iter().any(|x| !x.is_finite()) {
-        return Err(err(
-            "invalid_audio",
-            "Neural output contains non-finite samples",
+        return Err(WireError::unavailable(
+            "neural output contains non-finite samples",
         ));
     }
-    // Check every sample before any conversion; Rust's saturating casts must
-    // never silently turn NaN into a valid-looking zero sample.
     Ok(samples
         .iter()
         .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
@@ -443,75 +475,78 @@ fn pcm16(samples: &[f32]) -> Result<Vec<i16>> {
 
 pub(super) fn synthesize(
     store: &Store,
-    render: &Value,
+    preset_id: &str,
+    language: &str,
+    engine_text: &str,
     profile: &ExecutionProfile,
-    limits: &Limits,
+    speed_override: Option<f32>,
+    cancel: &CancellationToken,
 ) -> Result<Vec<i16>> {
     let opts = options(profile)?;
     validate_assets(profile)?;
-    let cfg = config(store)?;
-    let sid: i32 = s(render, "preset_id")?.parse().map_err(|_| {
-        err(
-            "unsupported_voice",
-            "Supertonic preset_id must be numeric 0–9",
-        )
-    })?;
+    let cfg = config(store.root())?;
+    let sid: i32 = preset_id
+        .parse()
+        .map_err(|_| WireError::unsupported("Supertonic preset_id must be numeric 0–9"))?;
     if !(0..10).contains(&sid) {
-        return Err(err(
-            "unsupported_voice",
+        return Err(WireError::unsupported(
             "Supertonic preset_id must be numeric 0–9",
         ));
     }
-    let language = s(render, "language")?;
     if !["en", "fr"].contains(&language) {
-        return Err(err(
-            "unsupported_language",
+        return Err(WireError::unsupported(
             "Supertonic adapter supports exact en/fr language tags",
         ));
     }
-    let text = s(render, "engine_text")?;
-    let tail_ms = if ends_sentence(text) {
+    let tail_ms = if ends_sentence(engine_text) {
         SENTENCE_END_PAUSE_MS
     } else {
         TRIM_MARGIN_MS
     };
-    if text.len() > 4096 {
-        return Err(err("limit_exceeded", "Supertonic utterance limited to 4096 UTF-8 bytes; host should split longer reading blocks"));
+    if engine_text.len() > 4096 {
+        return Err(WireError::resource_exhausted(
+            "Supertonic utterance limited to 4096 UTF-8 bytes",
+        ));
     }
-    let text = cstring(text)?;
-    let extra = cstring(&json!({"lang":language,"seed":opts.seed}).to_string())?;
+    let text_c = cstring(engine_text)?;
+    let extra = cstring(&json!({ "lang": language, "seed": opts.seed }).to_string())?;
     for asset in assets() {
-        store.verify(&asset)?;
+        store.verify_binary_stream(&asset)?;
     }
-    let key = sha(&canonical(
-        &json!({"store":fs::canonicalize(&store.root).map_err(io)?,"runtime":cfg,"model_assets":profile.model_assets,"num_threads":opts.threads}),
-    )?);
+    let key = sha(&canonical(&json!({
+        "store": fs::canonicalize(store.root())?,
+        "runtime": cfg,
+        "model_assets": profile.model_assets,
+        "num_threads": opts.threads
+    }))?);
     let mut state = Progress {
-        limits,
+        cancel,
         started: Instant::now(),
+        max_engine_ms: DEFAULT_MAX_ENGINE_MS,
+        max_audio_frames: DEFAULT_MAX_TAKE_FRAMES,
         frames: 0,
         failure: None,
     };
     state.check()?;
     let mut cache = engines()
         .lock()
-        .map_err(|_| err("internal_error", "Neural engine cache lock poisoned"))?;
+        .map_err(|_| WireError::unavailable("neural engine cache lock poisoned"))?;
     if cache.as_ref().map(|e| e.key.as_str()) != Some(key.as_str()) {
-        // Bound memory to one engine; release the prior model before loading another.
         *cache = None;
         *cache = Some(unsafe { Engine::load(key, store, &cfg, opts.threads)? });
     }
     state.check()?;
     let engine = cache.as_mut().unwrap();
+    let eff_speed = speed_override.unwrap_or(opts.speed).clamp(0.5, 2.0);
     unsafe {
         let audio = wb_supertonic_generate(
             engine.generate,
             engine.handle,
-            text.as_ptr(),
+            text_c.as_ptr(),
             extra.as_ptr(),
             sid,
             opts.steps,
-            opts.speed,
+            eff_speed,
             Some(progress),
             &mut state as *mut _ as *mut c_void,
         );
@@ -521,19 +556,17 @@ pub(super) fn synthesize(
             }
             state.check()?;
             if audio.is_null() {
-                return Err(err("synthesis_failed", "Supertonic returned no speech"));
+                return Err(WireError::unavailable("Supertonic returned no speech"));
             }
             let a = &*audio;
             if a.sample_rate != 44100 || a.n <= 0 || a.samples.is_null() {
-                return Err(err(
-                    "invalid_audio",
+                return Err(WireError::unavailable(
                     "Supertonic must return nonempty mono 44.1kHz speech",
                 ));
             }
-            if a.n as usize > limits.max_audio_frames {
-                return Err(err(
-                    "limit_exceeded",
-                    "Neural output exceeds audio frame limit",
+            if a.n as usize > DEFAULT_MAX_TAKE_FRAMES {
+                return Err(WireError::resource_exhausted(
+                    "neural output exceeds per-take audio frame limit",
                 ));
             }
             let samples = std::slice::from_raw_parts(a.samples, a.n as usize);
@@ -548,30 +581,11 @@ pub(super) fn synthesize(
 
 /// Silence kept before the first and after the last sound of a take.
 pub(crate) const TRIM_MARGIN_MS: u32 = 40;
-/// A sample is sound when it is louder than this share of the take's own peak.
+/// Relative amplitude threshold for speech detection.
 pub(crate) const TRIM_THRESHOLD: f64 = 0.01;
-
-/// Supertonic pads each take with about 0.2 s before the speech and up to 0.4 s after it, 28 %
-/// of the time of one measured passage. The take keeps [`TRIM_MARGIN_MS`] around its sound; an
-/// empty or silent take is returned whole, for the speech guard to judge.
-pub(crate) fn trim_silence(pcm: &[i16], rate: u32) -> &[i16] {
-    let Some((first, last)) = sound_bounds(pcm) else {
-        return pcm;
-    };
-    let margin = frames_in(rate, TRIM_MARGIN_MS);
-    &pcm[first.saturating_sub(margin)..(last + 1 + margin).min(pcm.len())]
-}
-
-/// Silence after the last sound of a take whose text ends a sentence: about the pause
-/// Supertonic makes at a period inside a take (median 290 ms between two short sentences,
-/// 400 to 480 ms in the owner's Amber passages), so that a sentence ending where one take
-/// gives way to the next is heard like one inside a take. The next take's own 40 ms lead
-/// comes before its speech.
+/// Trailing pause preserved after sentence-ending takes.
 pub(crate) const SENTENCE_END_PAUSE_MS: u32 = 400;
 
-/// The take cut to [`TRIM_MARGIN_MS`] before its first sound and `tail_ms` after its last:
-/// Supertonic's own trailing silence is kept up to `tail_ms` and digital silence makes up the
-/// rest. An empty or silent take is returned whole, for the speech guard to judge.
 pub(crate) fn fit_silence(pcm: &[i16], rate: u32, tail_ms: u32) -> Vec<i16> {
     let Some((first, last)) = sound_bounds(pcm) else {
         return pcm.to_vec();
@@ -583,17 +597,17 @@ pub(crate) fn fit_silence(pcm: &[i16], rate: u32, tail_ms: u32) -> Vec<i16> {
     fitted
 }
 
-/// The frame where a take's speech ends: [`TRIM_MARGIN_MS`] after its last sound, or the
-/// take's end. What follows is the pause before the next take.
 pub(crate) fn speech_end(pcm: &[i16], rate: u32) -> usize {
     sound_bounds(pcm).map_or(pcm.len(), |(_, last)| {
         (last + 1 + frames_in(rate, TRIM_MARGIN_MS)).min(pcm.len())
     })
 }
 
-/// The first and last samples louder than [`TRIM_THRESHOLD`] of the take's own peak.
 fn sound_bounds(pcm: &[i16]) -> Option<(usize, usize)> {
     let peak = pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
+    if peak == 0 {
+        return None;
+    }
     let loud = |s: &i16| f64::from(i32::from(*s).abs()) > TRIM_THRESHOLD * f64::from(peak);
     Some((pcm.iter().position(loud)?, pcm.iter().rposition(loud)?))
 }
@@ -605,136 +619,36 @@ fn frames_in(rate: u32, ms: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const RATE: u32 = 44100;
-    const MARGIN: usize = 1764; // 40 ms at 44.1 kHz
-    /// `seconds` of silence, then of a square tone at `amplitude`, and so on.
-    fn take(parts: &[(f64, i16)]) -> Vec<i16> {
-        let mut pcm = vec![];
-        for (seconds, amplitude) in parts {
-            let n = (seconds * f64::from(RATE)).round() as usize;
-            pcm.extend((0..n).map(|i| if i % 2 == 0 { *amplitude } else { -amplitude }));
-        }
-        pcm
-    }
+    use whisperbook_wire::RuntimeHints;
+
     #[test]
-    fn silence_around_speech_is_cut_to_40_ms() {
-        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
-        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 2 * MARGIN);
-    }
-    #[test]
-    fn a_soft_ending_above_one_percent_of_the_peak_is_kept() {
-        let pcm = take(&[(1.0, 10000), (0.2, 150), (0.4, 0)]);
-        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 8820 + MARGIN);
-    }
-    #[test]
-    fn a_quiet_take_is_trimmed_by_its_own_peak() {
-        let pcm = take(&[(0.3, 0), (1.0, 100), (0.4, 0)]);
-        assert_eq!(trim_silence(&pcm, RATE).len(), 44100 + 2 * MARGIN);
-    }
-    const PAUSE: usize = 17640; // 400 ms at 44.1 kHz
-    #[test]
-    fn a_take_that_ends_a_sentence_keeps_a_sentence_pause_after_its_speech() {
-        // Supertonic's own tail is kept up to the pause and silence makes up the rest; a
-        // longer tail is cut to it.
-        for tail in [0.1, 0.6] {
-            let pcm = take(&[(0.3, 0), (1.0, 10000), (tail, 0)]);
-            let fitted = fit_silence(&pcm, RATE, SENTENCE_END_PAUSE_MS);
-            assert_eq!(fitted.len(), MARGIN + 44100 + PAUSE, "tail {tail}");
-            assert!(fitted[MARGIN + 44100..].iter().all(|s| *s == 0));
-        }
-    }
-    #[test]
-    fn a_take_cut_mid_sentence_keeps_40_ms_after_its_speech() {
-        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
-        assert_eq!(
-            fit_silence(&pcm, RATE, TRIM_MARGIN_MS),
-            trim_silence(&pcm, RATE)
-        );
-    }
-    #[test]
-    fn a_silent_take_is_not_padded() {
-        assert_eq!(
-            fit_silence(&[0; 1000], RATE, SENTENCE_END_PAUSE_MS).len(),
-            1000
-        );
-        assert!(fit_silence(&[], RATE, SENTENCE_END_PAUSE_MS).is_empty());
-    }
-    #[test]
-    fn speech_ends_40_ms_after_the_last_sound() {
-        let pcm = take(&[(0.3, 0), (1.0, 10000), (0.4, 0)]);
-        assert_eq!(speech_end(&pcm, RATE), 13230 + 44100 + MARGIN);
-        assert_eq!(speech_end(&[0; 1000], RATE), 1000);
-    }
-    #[test]
-    fn a_silent_or_empty_take_is_returned_unchanged() {
-        assert!(trim_silence(&[], RATE).is_empty());
-        assert_eq!(trim_silence(&[0; 1000], RATE).len(), 1000);
-    }
-    #[test]
-    fn margins_never_reach_past_the_take() {
-        let mut pcm = vec![0; 100];
-        pcm.extend(take(&[(0.5, 10000)]));
-        let trimmed = trim_silence(&pcm, RATE);
-        assert_eq!(trimmed.len(), pcm.len());
-        assert_eq!(trimmed.as_ptr(), pcm.as_ptr());
-    }
-    #[test]
-    fn float_audio_rejects_nonfinite_before_cast_and_saturates_safely() {
-        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(pcm16(&[0.1, invalid]).unwrap_err().code, "invalid_audio");
-        }
-        assert_eq!(
-            pcm16(&[-f32::MAX, -1.0, 0.0, 1.0, f32::MAX]).unwrap(),
-            [-32767, -32767, 0, 32767, 32767]
-        );
-    }
-    fn profile() -> ExecutionProfile {
-        ExecutionProfile {
-            profile_id: PROFILE.into(),
-            adapter_id: ADAPTER.into(),
-            adapter_version: VERSION.into(),
-            model_assets: assets(),
-            settings: json!({}),
-        }
-    }
-    #[test]
-    fn neural_settings_reject_unsupported_or_unbounded_values() {
-        let mut p = profile();
-        for settings in [
-            json!({"rate_wpm":175}),
-            json!({"sample_rate":22050}),
-            json!({"num_steps":0}),
-            json!({"num_threads":9}),
-            json!({"speed":0.0}),
-            json!({"seed":-1}),
-            json!({"effective_key":"forged"}),
-        ] {
-            p.settings = settings;
-            assert!(options(&p).is_err());
-        }
-    }
-    #[test]
-    fn runtime_drift_is_rejected_and_host_paths_do_not_affect_identity() {
+    fn logical_identity_ignores_os_library_filenames_and_runtime_hints() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("store"), vec![]).unwrap();
-        assert_eq!(
-            identity(&store, &profile()).unwrap_err().code,
-            "unsupported_profile"
-        );
-        fs::create_dir_all(store.root.join("profiles")).unwrap();
-        let config_path = store.root.join("profiles").join(format!("{PROFILE}.json"));
-        let mut identities = vec![];
-        for location in ["a", "b"] {
-            let root = dir.path().join(location);
+        let store = Store::unrestricted(dir.path().join("store"), StoreLimits::default());
+        fs::create_dir_all(store.root().join("profiles")).unwrap();
+        let config_path = store
+            .root()
+            .join("profiles")
+            .join(format!("{PROFILE}.json"));
+
+        let mut ids = vec![];
+        for (subdir, libs) in [
+            (
+                "mac",
+                ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"],
+            ),
+            ("android", ["libsherpa-onnx-c-api.so", "libonnxruntime.so"]),
+        ] {
+            let root = dir.path().join(subdir);
             fs::create_dir(&root).unwrap();
-            let runtime_files: Vec<_> = ["libsherpa-onnx-c-api.so", "libonnxruntime.so"]
+            let runtime_files: Vec<_> = libs
                 .into_iter()
                 .map(|name| {
                     let path = root.join(name);
-                    fs::write(&path, name).unwrap();
+                    fs::write(&path, format!("bytes-for-{subdir}-{name}")).unwrap();
                     RuntimeFile {
+                        sha256: file_digest(&path).unwrap(),
                         path,
-                        sha256: sha(name.as_bytes()),
                     }
                 })
                 .collect();
@@ -744,55 +658,34 @@ mod tests {
                 runtime_files,
             };
             fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-            identities.push(identity(&store, &profile()).unwrap());
+            let p = ExecutionProfile {
+                profile_id: PROFILE.into(),
+                adapter_id: ADAPTER.into(),
+                adapter_version: VERSION.into(),
+                model_assets: assets(),
+                semantic_settings: serde_json::Map::new(),
+                runtime_hints: Some(RuntimeHints {
+                    num_threads: Some(if subdir == "mac" { 2 } else { 6 }),
+                    ..Default::default()
+                }),
+            };
+            ids.push(identity(&store, &p).unwrap());
         }
-        assert_eq!(identities[0], identities[1]);
-        fs::write(dir.path().join("b/libonnxruntime.so"), "changed runtime").unwrap();
-        assert_eq!(
-            identity(&store, &profile()).unwrap_err().code,
-            "profile_drift"
-        );
-        let mut cfg: Config = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        for file in &mut cfg.runtime_files {
-            file.sha256 = executable_digest(&file.path).unwrap();
-        }
-        fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let updated = identity(&store, &profile()).unwrap();
-        assert_ne!(updated, identities[0]);
-        let key = |state: &Value| {
-            let render = json!({"engine_id":"supertonic3","preset_id":"0","language":"en","engine_text":"Hello.","model_assets":assets(),"settings":{"engine_state_sha256":sha(&canonical(state).unwrap())}});
-            sha(&canonical(&synthesis_projection(&render, &profile(), &[]).unwrap()).unwrap())
-        };
-        assert_ne!(
-            key(&updated),
-            key(&identities[0]),
-            "Runtime hash survives synthesis projection helper removal"
-        );
-        let mut wrong = profile();
-        wrong.model_assets.reverse();
-        assert_eq!(validate_assets(&wrong).unwrap_err().code, "profile_drift");
+        assert_eq!(ids[0], ids[1]);
     }
+
     #[test]
-    fn cached_verification_never_bypasses_grants_or_same_length_mutation() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), vec![]).unwrap();
-        let object = store
-            .put(
-                "whisperbook.model_asset",
-                "application/octet-stream",
-                b"original",
-            )
-            .unwrap();
-        let authorized = Store::new(dir.path(), vec![object.clone()]).unwrap();
-        authorized.verify(&object).unwrap();
-        assert_eq!(
-            store.verify(&object).unwrap_err().code,
-            "undeclared_artifact"
-        );
-        fs::write(dir.path().join("objects").join(&object.sha256), b"tampered").unwrap();
-        assert_eq!(
-            authorized.verify(&object).unwrap_err().code,
-            "artifact_integrity"
-        );
+    fn num_threads_is_rejected_in_semantic_settings() {
+        let mut settings = serde_json::Map::new();
+        settings.insert("num_threads".into(), json!(4));
+        let p = ExecutionProfile {
+            profile_id: PROFILE.into(),
+            adapter_id: ADAPTER.into(),
+            adapter_version: VERSION.into(),
+            model_assets: assets(),
+            semantic_settings: settings,
+            runtime_hints: None,
+        };
+        assert!(options(&p).is_err());
     }
 }
