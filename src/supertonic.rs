@@ -197,14 +197,15 @@ pub fn install(
     let mut source = Vec::new();
     for f in descriptor["files"].as_array().unwrap() {
         let expected: ArtifactRef = serde_json::from_value(f["artifact"].clone()).unwrap();
-        let bytes = fs::read(model_directory.join(f["filename"].as_str().unwrap()))?;
-        if bytes.len() as u64 != expected.byte_length || sha(&bytes) != expected.sha256 {
+        let src_path = model_directory.join(f["filename"].as_str().unwrap());
+        let len = fs::metadata(&src_path)?.len();
+        if len != expected.byte_length || file_digest(&src_path)? != expected.sha256 {
             return Err(WireError::integrity_failure(format!(
                 "pack mismatch: {}",
                 f["filename"]
             )));
         }
-        source.push((expected, bytes));
+        source.push((expected, src_path));
     }
     let mut runtime_files = vec![];
     for path in std::iter::once(library.to_path_buf()).chain(dependencies.iter().cloned()) {
@@ -220,8 +221,8 @@ pub fn install(
         library,
         runtime_files,
     };
-    for (r, bytes) in source {
-        store.put_bytes(&r.schema_id, r.schema_version, &r.media_type, &bytes)?;
+    for (r, src_path) in source {
+        store.put_binary_file(&r.schema_id, r.schema_version, &r.media_type, &src_path)?;
     }
     let profiles_dir = store_root.join("profiles");
     fs::create_dir_all(&profiles_dir)?;

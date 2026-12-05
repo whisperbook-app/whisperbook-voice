@@ -218,18 +218,19 @@ pub fn install(
 ) -> Result<Value> {
     let store = Store::unrestricted(store_root, StoreLimits::default());
     for voice in voices() {
-        let bytes = fs::read(archive_directory.join(&voice.archive_filename))?;
-        if bytes.len() as u64 != voice.archive.byte_length || sha(&bytes) != voice.archive.sha256 {
+        let src_path = archive_directory.join(&voice.archive_filename);
+        let len = fs::metadata(&src_path)?.len();
+        if len != voice.archive.byte_length || file_digest(&src_path)? != voice.archive.sha256 {
             return Err(WireError::integrity_failure(format!(
                 "Piper archive mismatch: {}",
                 voice.archive_filename
             )));
         }
-        store.put_bytes(
+        store.put_binary_file(
             &voice.archive.schema_id,
             voice.archive.schema_version,
             &voice.archive.media_type,
-            &bytes,
+            &src_path,
         )?;
     }
     let mut runtime_files = vec![];

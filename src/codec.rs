@@ -535,7 +535,7 @@ impl<W: Write> OggOpusWriter<W> {
         input_sample_rate: u32,
     ) -> Result<(), WireError> {
         let head = build_opus_head(pre_skip, input_sample_rate);
-        let tags = build_opus_tags("whisperbook-voice 2.0.0");
+        let tags = build_opus_tags(concat!("whisperbook-voice ", env!("CARGO_PKG_VERSION")));
         write_ogg_page(&mut self.writer, 0x02, 0, self.serial, 0, &[head])?;
         write_ogg_page(&mut self.writer, 0x00, 0, self.serial, 1, &[tags])?;
         self.page_seq = 2;
@@ -1046,7 +1046,10 @@ fn build_moov(
     if let Some(author) = metadata.author {
         ilst_p.extend_from_slice(&ilst_text_item(b"\xa9ART", author));
     }
-    ilst_p.extend_from_slice(&ilst_text_item(b"\xa9too", "whisperbook-voice 2.0.0"));
+    ilst_p.extend_from_slice(&ilst_text_item(
+        b"\xa9too",
+        concat!("whisperbook-voice ", env!("CARGO_PKG_VERSION")),
+    ));
     if let Some(cover) = metadata.cover_bytes {
         ilst_p.extend_from_slice(&ilst_cover_item(cover));
     }

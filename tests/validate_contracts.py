@@ -77,8 +77,8 @@ def main() -> int:
     # 1. Validate describe()
     caps = json.loads(run_cli(binary, ["describe"]))
     validate(reg, contracts, "capabilities.schema.json", caps)
-    assert caps["wire_version"] == "2.0.0"
-    assert caps["adapter_version"] == "2.0.0"
+    assert caps["wire_version"] == "2.1.0"
+    assert caps["adapter_version"] == "2.1.0"
     op_ids = {o["operation_id"] for o in caps["operations"]}
     assert op_ids == {
         "voice.suggest",
@@ -264,7 +264,7 @@ def main() -> int:
                     "execution_profile": {
                         "profile_id": "diagnostic-v2",
                         "adapter_id": "whisperbook-voice",
-                        "adapter_version": "2.0.0",
+                        "adapter_version": "2.1.0",
                         "model_assets": [],
                         "semantic_settings": extra_settings or {},
                         "runtime_hints": {"num_threads": 2, "accelerator": "cpu"},

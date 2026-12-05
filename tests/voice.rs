@@ -540,7 +540,7 @@ fn cabi_streaming_callbacks_cancellation_and_mit_piper_rejection() {
         .to_owned();
     unsafe { wb_voice_free(desc_ptr) };
     let caps: Capabilities = serde_json::from_str(&desc_str).unwrap();
-    assert_eq!(caps.wire_version, "2.0.0");
+    assert_eq!(caps.wire_version, WIRE_VERSION);
     assert_eq!(caps.operations.len(), 7);
 
     // 2. wb_voice_call_with_events streams live events and honors cancel callback.
@@ -648,4 +648,136 @@ fn cabi_streaming_callbacks_cancellation_and_mit_piper_rejection() {
             whisperbook_wire::ErrorCode::Unsupported
         );
     }
+}
+
+#[test]
+fn dereferenced_grants_work_without_raw_book_or_mentions_and_large_model_budget_is_isolated() {
+    let mut h = Harness::new();
+    let (lib, s1, _) = h.build_two_chapter_fixture(None, false);
+
+    // 1. Build a `cast_candidates` referencing an ungranted, non-existent `mention_set` —
+    // proves `voice.suggest` obeys `grants.dereferenced` and never walks 200+ mention/slice closures!
+    let ghost_mention = ArtifactRef {
+        schema_id: "whisperbook.mention_set".into(),
+        schema_version: ARTIFACT_SCHEMA_VERSION,
+        sha256: "a".repeat(64),
+        byte_length: 1_000_000,
+        media_type: "application/json".into(),
+    };
+    let cast_ref = h.put_json(
+        "whisperbook.cast_candidates",
+        &json!({
+            "schema_id": "whisperbook.cast_candidates",
+            "schema_version": 2,
+            "mention_sets": [ghost_mention],
+            "candidates": [{
+                "candidate_id": "cand-alice",
+                "display_name": "Alice",
+                "aliases": ["Alice"],
+                "gender": "female",
+                "evidence": []
+            }]
+        }),
+    );
+
+    // Invoke `voice.suggest` with ONLY `[cast_ref, lib]` (no mention_sets, no segmentations, no slices).
+    let inv_suggest = Invocation {
+        execution_id: "deref-suggest".into(),
+        attempt_id: "1".into(),
+        request: Request {
+            operation_id: "voice.suggest".into(),
+            operation_version: OPERATION_VERSION,
+            payload: json!({
+                "cast_candidates": cast_ref,
+                "voice_library": lib,
+            }),
+            input_artifacts: vec![cast_ref.clone(), lib.clone()],
+            required_features: vec![],
+            execution_profile: h.diagnostic_profile(Map::new()),
+        },
+        limits: None,
+    };
+    let (events, res) = execute(&inv_suggest, h.dir.path(), CancellationToken::new());
+    assert!(
+        res.is_ok(),
+        "voice.suggest failed with dereferenced grants: {res:?}"
+    );
+    assert!(matches!(events.last(), Some(Event::Completed { .. })));
+
+    // 2. Invoke `voice.render` with ONLY the minimal dereferenced prepare set
+    // `[script, reading_book, voice_assignment, voice_library]` — NO `raw_book` or `source_snapshot`!
+    let store_all = Store::unrestricted(h.dir.path(), StoreLimits::default());
+    let script_doc = store_all
+        .read_json_value(&s1, "whisperbook.script", &[ARTIFACT_SCHEMA_VERSION])
+        .unwrap();
+    let rb_ref: ArtifactRef = serde_json::from_value(script_doc["reading_book"].clone()).unwrap();
+    let va_ref: ArtifactRef =
+        serde_json::from_value(script_doc["voice_assignment"].clone()).unwrap();
+    let deref_render_grants = vec![s1.clone(), rb_ref.clone(), va_ref.clone(), lib.clone()];
+
+    let inv_render = Invocation {
+        execution_id: "deref-render".into(),
+        attempt_id: "1".into(),
+        request: Request {
+            operation_id: "voice.render".into(),
+            operation_version: OPERATION_VERSION,
+            payload: json!({
+                "script": s1,
+                "utterance_id": "u-0",
+                "return_timing": true
+            }),
+            input_artifacts: deref_render_grants,
+            required_features: vec!["diagnostic.audio".into()],
+            execution_profile: h.diagnostic_profile(Map::new()),
+        },
+        limits: None,
+    };
+    let (render_events, render_res) = execute(&inv_render, h.dir.path(), CancellationToken::new());
+    assert!(
+        render_res.is_ok(),
+        "voice.render failed with dereferenced grants: {render_res:?}"
+    );
+    assert!(matches!(
+        render_events.last(),
+        Some(Event::Completed { .. })
+    ));
+
+    // 3. Verify `put_binary_file` + `verify_binary_stream` supports model assets exceeding
+    // both the 32 MiB object cap and the old 128 MiB input cap under default StoreLimits!
+    let tmp_model_dir = tempfile::tempdir().unwrap();
+    let model_path = tmp_model_dir.path().join("large.onnx");
+    {
+        let f = std::fs::File::create(&model_path).unwrap();
+        f.set_len(70 * 1024 * 1024).unwrap(); // 70 MiB > 32 MiB object cap
+    }
+    let m1 = store_all
+        .put_binary_file(
+            "whisperbook.model_asset",
+            ARTIFACT_SCHEMA_VERSION,
+            "application/octet-stream",
+            &model_path,
+        )
+        .unwrap();
+    let model_path_2 = tmp_model_dir.path().join("large2.onnx");
+    {
+        let mut f = std::fs::File::create(&model_path_2).unwrap();
+        use std::io::Write;
+        f.write_all(&[1u8]).unwrap();
+        f.set_len(75 * 1024 * 1024).unwrap(); // 75 MiB -> 145 MiB total > old 128 MiB cap!
+    }
+    let m2 = store_all
+        .put_binary_file(
+            "whisperbook.model_asset",
+            ARTIFACT_SCHEMA_VERSION,
+            "application/octet-stream",
+            &model_path_2,
+        )
+        .unwrap();
+    let granted_models = Store::granted(
+        h.dir.path(),
+        &[m1.clone(), m2.clone()],
+        StoreLimits::default(),
+    );
+    assert!(granted_models.verify_binary_stream(&m1).is_ok());
+    assert!(granted_models.verify_binary_stream(&m2).is_ok());
 }

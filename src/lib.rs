@@ -1,4 +1,4 @@
-//! Independent artifact-scoped local speech processor (Contracts v2.0).
+//! Independent artifact-scoped local speech processor (Contracts v2.1).
 //!
 //! Pure-protocol boundary (ADR 0023): depends only on `whisperbook-wire`.
 //! Default build is 100% MIT/Apache-2.0 permissive (ADR 0024); optional GPL-3.0
@@ -33,6 +33,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
 use whisperbook_wire::{
     cabi::{
@@ -645,49 +646,286 @@ fn read_typed(store: &Store, v: &Value, short_id: &str) -> Result<std::sync::Arc
     store.read_json_value(&r, &expected, &[ARTIFACT_SCHEMA_VERSION])
 }
 
-fn collect_refs(v: &Value) -> Result<Vec<ArtifactRef>> {
-    let mut out = Vec::new();
-    match v {
-        Value::Object(m) => {
-            if m.contains_key("sha256")
-                && m.contains_key("byte_length")
-                && m.contains_key("schema_id")
-            {
-                out.push(reference(v)?);
-            } else {
-                for x in m.values() {
-                    out.extend(collect_refs(x)?);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for x in items {
-                out.extend(collect_refs(x)?);
-            }
-        }
-        _ => {}
-    }
-    Ok(out)
+fn verify_json_ref(
+    store: &Store,
+    val: &Value,
+    expected_schema: &str,
+    seen: &mut HashSet<ArtifactRef>,
+    cancel: &CancellationToken,
+) -> Result<std::sync::Arc<Value>> {
+    let r = reference(val)?;
+    cancel.check()?;
+    store.authorize(&r)?;
+    seen.insert(r.clone());
+    store.read_json_value(&r, expected_schema, &[ARTIFACT_SCHEMA_VERSION])
 }
 
-fn verify_closure(
+fn verify_prepare_set(
     store: &Store,
-    r: &ArtifactRef,
+    script_val: &Value,
+    extra_pronunciations: Option<&Value>,
     seen: &mut HashSet<ArtifactRef>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    if !seen.insert(r.clone()) {
-        return Ok(());
+    let script = verify_json_ref(store, script_val, "whisperbook.script", seen, cancel)?;
+    let rb = script
+        .get("reading_book")
+        .ok_or_else(|| WireError::invalid_input("script missing reading_book"))?;
+    let _ = verify_json_ref(store, rb, "whisperbook.reading_book", seen, cancel)?;
+    let va_val = script
+        .get("voice_assignment")
+        .ok_or_else(|| WireError::invalid_input("script missing voice_assignment"))?;
+    let va = verify_json_ref(store, va_val, "whisperbook.voice_assignment", seen, cancel)?;
+    let lib_val = va
+        .get("voice_library")
+        .ok_or_else(|| WireError::invalid_input("voice_assignment missing voice_library"))?;
+    let _ = verify_json_ref(store, lib_val, "whisperbook.voice_library", seen, cancel)?;
+    if let Some(pron) = script.get("pronunciations").filter(|v| !v.is_null()) {
+        let _ = verify_json_ref(
+            store,
+            pron,
+            "whisperbook.pronunciation_intents",
+            seen,
+            cancel,
+        )?;
     }
-    cancel.check()?;
-    store.authorize(r)?;
-    if r.media_type == "application/json" {
-        let val = store.read_json_value(r, &r.schema_id, &[r.schema_version])?;
-        for dep in collect_refs(&val)? {
-            verify_closure(store, &dep, seen, cancel)?;
+    if let Some(pron) = extra_pronunciations.filter(|v| !v.is_null()) {
+        let _ = verify_json_ref(
+            store,
+            pron,
+            "whisperbook.pronunciation_intents",
+            seen,
+            cancel,
+        )?;
+    }
+    Ok(())
+}
+
+/// Process-local stat signature `(byte_len, mtime, inode)` for large (>= 1 MiB) model assets
+/// already cryptographically verified by `Store::verify_binary_stream`, avoiding re-hashing
+/// 145+ MB of ONNX weights on every utterance while catching any on-disk change immediately.
+type VerifiedModelMap = HashMap<(PathBuf, String), (u64, Option<SystemTime>, u64)>;
+
+fn verify_model_assets(
+    store: &Store,
+    model_assets: &[ArtifactRef],
+    limits: Option<&Limits>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    static VERIFIED: OnceLock<Mutex<VerifiedModelMap>> = OnceLock::new();
+    let explicit_input_limit = limits.and_then(|l| l.max_input_bytes).is_some();
+    let root_key = fs::canonicalize(store.root()).unwrap_or_else(|_| store.root().to_path_buf());
+
+    for asset in model_assets {
+        cancel.check()?;
+        store.authorize(asset)?;
+        if !explicit_input_limit && asset.byte_length >= 1024 * 1024 {
+            let path = store.root().join("objects").join(&asset.sha256);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.len() == asset.byte_length {
+                    let sig = (meta.len(), meta.modified().ok(), file_inode(&meta));
+                    let key = (root_key.clone(), asset.sha256.clone());
+                    if let Ok(guard) = VERIFIED.get_or_init(Default::default).lock() {
+                        if guard.get(&key) == Some(&sig) {
+                            continue;
+                        }
+                    }
+                    store.verify_binary_stream(asset)?;
+                    if let Ok(mut guard) = VERIFIED.get_or_init(Default::default).lock() {
+                        if guard.len() >= 128 {
+                            guard.clear();
+                        }
+                        guard.insert(key, sig);
+                    }
+                    continue;
+                }
+            }
         }
-    } else {
-        store.verify_binary_stream(r)?;
+        store.verify_binary_stream(asset)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_inode(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_inode(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+/// Verify ONLY the exact operation-specific dereferenced grant set (Contracts v2.1 `grants.dereferenced`),
+/// never traversing unreferenced ancestor artifacts (`raw_book`, `source_bytes`, `mention_sets`,
+/// `segmentations`, `chapter_slices`) and never stream-hashing unused neural `model_assets`.
+fn verify_operation_inputs(
+    store: &Store,
+    operation_id: &str,
+    payload: &Value,
+    model_assets: &[ArtifactRef],
+    limits: Option<&Limits>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut seen: HashSet<ArtifactRef> = HashSet::new();
+    match operation_id {
+        "voice.suggest" => {
+            let cast = payload
+                .get("cast_candidates")
+                .ok_or_else(|| WireError::invalid_input("missing cast_candidates"))?;
+            let lib = payload
+                .get("voice_library")
+                .ok_or_else(|| WireError::invalid_input("missing voice_library"))?;
+            let _ = verify_json_ref(
+                store,
+                cast,
+                "whisperbook.cast_candidates",
+                &mut seen,
+                cancel,
+            )?;
+            let _ = verify_json_ref(store, lib, "whisperbook.voice_library", &mut seen, cancel)?;
+            for asset in model_assets {
+                store.authorize(asset)?;
+            }
+        }
+        "voice.prepare" => {
+            let script = payload
+                .get("script")
+                .ok_or_else(|| WireError::invalid_input("missing script"))?;
+            verify_prepare_set(
+                store,
+                script,
+                payload.get("pronunciations"),
+                &mut seen,
+                cancel,
+            )?;
+            for asset in model_assets {
+                store.authorize(asset)?;
+            }
+        }
+        "voice.render" => {
+            let script = payload
+                .get("script")
+                .ok_or_else(|| WireError::invalid_input("missing script"))?;
+            verify_prepare_set(
+                store,
+                script,
+                payload.get("pronunciations"),
+                &mut seen,
+                cancel,
+            )?;
+            verify_model_assets(store, model_assets, limits, cancel)?;
+        }
+        "voice.synthesize" => {
+            let rr_val = payload
+                .get("render_request")
+                .ok_or_else(|| WireError::invalid_input("missing render_request"))?;
+            let rr = verify_json_ref(
+                store,
+                rr_val,
+                "whisperbook.render_request",
+                &mut seen,
+                cancel,
+            )?;
+            let script = rr
+                .get("script")
+                .ok_or_else(|| WireError::invalid_input("render_request missing script"))?;
+            verify_prepare_set(store, script, rr.get("pronunciations"), &mut seen, cancel)?;
+            verify_model_assets(store, model_assets, limits, cancel)?;
+        }
+        "voice.timing" => {
+            let take_val = payload
+                .get("take")
+                .ok_or_else(|| WireError::invalid_input("missing take"))?;
+            let rr_val = payload
+                .get("render_request")
+                .ok_or_else(|| WireError::invalid_input("missing render_request"))?;
+            let take = verify_json_ref(store, take_val, "whisperbook.take", &mut seen, cancel)?;
+            let _ = verify_json_ref(
+                store,
+                rr_val,
+                "whisperbook.render_request",
+                &mut seen,
+                cancel,
+            )?;
+            let audio_ref = reference(
+                take.get("audio")
+                    .ok_or_else(|| WireError::invalid_input("take missing audio"))?,
+            )?;
+            store.authorize(&audio_ref)?;
+            for asset in model_assets {
+                store.authorize(asset)?;
+            }
+        }
+        "voice.preview" => {
+            let lib = payload
+                .get("voice_library")
+                .ok_or_else(|| WireError::invalid_input("missing voice_library"))?;
+            let _ = verify_json_ref(store, lib, "whisperbook.voice_library", &mut seen, cancel)?;
+            verify_model_assets(store, model_assets, limits, cancel)?;
+        }
+        "voice.export" => {
+            let scripts = payload
+                .get("scripts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| WireError::invalid_input("missing scripts array"))?;
+            for s_val in scripts {
+                verify_prepare_set(store, s_val, None, &mut seen, cancel)?;
+            }
+            let takes = payload
+                .get("takes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| WireError::invalid_input("missing takes array"))?;
+            for t_val in takes {
+                let take = verify_json_ref(store, t_val, "whisperbook.take", &mut seen, cancel)?;
+                let rr_val = take
+                    .get("render_request")
+                    .ok_or_else(|| WireError::invalid_input("take missing render_request"))?;
+                let rr = verify_json_ref(
+                    store,
+                    rr_val,
+                    "whisperbook.render_request",
+                    &mut seen,
+                    cancel,
+                )?;
+                if let Some(pron) = rr.get("pronunciations").filter(|v| !v.is_null()) {
+                    let _ = verify_json_ref(
+                        store,
+                        pron,
+                        "whisperbook.pronunciation_intents",
+                        &mut seen,
+                        cancel,
+                    )?;
+                }
+                let audio_ref = reference(
+                    take.get("audio")
+                        .ok_or_else(|| WireError::invalid_input("take missing audio"))?,
+                )?;
+                store.authorize(&audio_ref)?;
+            }
+            if let Some(timings) = payload.get("timings").and_then(Value::as_array) {
+                for tm in timings {
+                    let _ = verify_json_ref(store, tm, "whisperbook.timing", &mut seen, cancel)?;
+                }
+            }
+            if let Some(cover) = payload
+                .get("metadata")
+                .and_then(|m| m.get("cover"))
+                .filter(|v| !v.is_null())
+            {
+                let cover_ref = reference(cover)?;
+                store.authorize(&cover_ref)?;
+            }
+            for asset in model_assets {
+                store.authorize(asset)?;
+            }
+        }
+        other => {
+            return Err(WireError::unsupported(format!(
+                "unknown voice operation: {other}"
+            )));
+        }
     }
     Ok(())
 }
@@ -3328,14 +3566,15 @@ pub fn execute_context(ctx: &mut ExecutionContext<'_>) -> Result<()> {
     )?;
     ctx.cancel.check()?;
 
-    // Verify full explicit grant closure over payload refs and model_assets.
-    let mut seen = HashSet::new();
-    for r in collect_refs(&req.payload)?
-        .into_iter()
-        .chain(req.execution_profile.model_assets.clone())
-    {
-        verify_closure(&ctx.store, &r, &mut seen, &ctx.cancel)?;
-    }
+    // Verify exact operation-specific dereferenced grant set (Contracts v2.1 `grants.dereferenced`).
+    verify_operation_inputs(
+        &ctx.store,
+        &req.operation_id,
+        &req.payload,
+        &req.execution_profile.model_assets,
+        ctx.invocation.limits.as_ref(),
+        &ctx.cancel,
+    )?;
 
     ctx.emitter
         .progress(0, 1, Some("Validated explicit artifact grants".to_string()))?;
@@ -3518,8 +3757,8 @@ mod unit_tests {
     #[test]
     fn describe_is_v2_and_excludes_piper_in_default_build() {
         let caps = describe();
-        assert_eq!(caps.wire_version, "2.0.0");
-        assert_eq!(caps.adapter_version, "2.0.0");
+        assert_eq!(caps.wire_version, WIRE_VERSION);
+        assert_eq!(caps.adapter_version, VERSION);
         assert_eq!(caps.operations.len(), 7);
         for op in &caps.operations {
             assert_eq!(op.operation_versions, vec![2]);

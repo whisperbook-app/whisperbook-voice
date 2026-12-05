@@ -1,9 +1,9 @@
 [package]
 name = "whisperbook-voice"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
-description = "Independent artifact-scoped local speech processor (Contracts v2.0)"
+description = "Independent artifact-scoped local speech processor (Contracts v2.1)"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
