@@ -6,6 +6,8 @@
 
 pub mod codec;
 pub mod mastering;
+#[cfg(feature = "phonon")]
+pub mod phonon;
 #[cfg(feature = "piper")]
 pub mod piper;
 pub mod reading;
@@ -59,6 +61,8 @@ pub type Result<T> = std::result::Result<T, WireError>;
 #[no_mangle]
 pub extern "C" fn wb_voice_release_models() {
     let _ = supertonic::release_models();
+    #[cfg(feature = "phonon")]
+    let _ = phonon::release_models();
     #[cfg(feature = "piper")]
     let _ = piper::release_models();
 }
@@ -128,9 +132,8 @@ pub fn canonical(value: &Value) -> Result<Vec<u8>> {
 fn engine_languages(engine: &str) -> &'static [&'static str] {
     match engine {
         "piper-vits" => &["fr"],
-        "supertonic3" | "diagnostic" | "system-say" | "external-native" | "android-system-tts" => {
-            &["en", "fr"]
-        }
+        "supertonic3" | "phonon" | "diagnostic" | "system-say" | "external-native"
+        | "android-system-tts" => &["en", "fr"],
         _ => &[],
     }
 }
@@ -152,6 +155,12 @@ fn engine_for_profile(p: &ExecutionProfile) -> Result<&'static str> {
         }
         "external-native-v2" => Ok("external-native"),
         supertonic::PROFILE => Ok("supertonic3"),
+        #[cfg(feature = "phonon")]
+        phonon::PROFILE_EN | phonon::PROFILE_FR => Ok("phonon"),
+        #[cfg(not(feature = "phonon"))]
+        "phonon-31m-en-v2" | "phonon-40m-fr-v2" => Err(WireError::unsupported(
+            "Phonon profiles require building whisperbook-voice with --features phonon",
+        )),
         #[cfg(feature = "piper")]
         piper::PROFILE => Ok("piper-vits"),
         #[cfg(not(feature = "piper"))]
@@ -343,6 +352,107 @@ pub fn describe() -> Capabilities {
                     option_values: Some(opt_vals),
                     licences: Some(supertonic_licences.clone()),
                 });
+            }
+
+            // Pure-permissive Phonon TTS via Gradium `ptts` Rust runtime (ADR 0030)
+            #[cfg(feature = "phonon")]
+            {
+                let phonon_en_pack = PackDefinition {
+                    pack_id: phonon::PACK_ID_EN.into(),
+                    labels: labels_en_fr("Phonon English (31M q8)", "Phonon anglais (31M q8)"),
+                    axes: vec![encoding_axis.clone()],
+                };
+                let phonon_en_licences = vec![
+                    LicenceInfo {
+                        name: "Apache-2.0 (Phonon 31M EN weights & voices)".into(),
+                        spdx: Some("Apache-2.0".into()),
+                        applies_to: LicenceAppliesTo::Model,
+                        commercial_use: CommercialUse::Allowed,
+                        acceptance_required: false,
+                        text: None,
+                        permissive_fallback: None,
+                    },
+                    LicenceInfo {
+                        name: "MIT OR Apache-2.0 (ptts runtime)".into(),
+                        spdx: Some("Apache-2.0".into()),
+                        applies_to: LicenceAppliesTo::Runtime,
+                        commercial_use: CommercialUse::Allowed,
+                        acceptance_required: false,
+                        text: None,
+                        permissive_fallback: None,
+                    },
+                ];
+                let phonon_fr_pack = PackDefinition {
+                    pack_id: phonon::PACK_ID_FR.into(),
+                    labels: labels_en_fr(
+                        "Phonon French (40M q8, CC BY-NC)",
+                        "Phonon français (40M q8, CC BY-NC)",
+                    ),
+                    axes: vec![encoding_axis.clone()],
+                };
+                let phonon_fr_licences = vec![
+                    LicenceInfo {
+                        name: "CC BY-NC 4.0 (Phonon 40M FR weights)".into(),
+                        spdx: Some("CC-BY-NC-4.0".into()),
+                        applies_to: LicenceAppliesTo::Model,
+                        commercial_use: CommercialUse::Blocked,
+                        acceptance_required: true,
+                        text: None,
+                        permissive_fallback: Some(supertonic::PROFILE.into()),
+                    },
+                    LicenceInfo {
+                        name: "MIT OR Apache-2.0 (ptts runtime & voices)".into(),
+                        spdx: Some("Apache-2.0".into()),
+                        applies_to: LicenceAppliesTo::Runtime,
+                        commercial_use: CommercialUse::Allowed,
+                        acceptance_required: false,
+                        text: None,
+                        permissive_fallback: None,
+                    },
+                ];
+                for (prof_id, langs, pack_def, lics) in [
+                    (
+                        phonon::PROFILE_EN,
+                        vec!["en".to_string()],
+                        phonon_en_pack,
+                        phonon_en_licences,
+                    ),
+                    (
+                        phonon::PROFILE_FR,
+                        vec!["fr".to_string()],
+                        phonon_fr_pack,
+                        phonon_fr_licences,
+                    ),
+                ] {
+                    let assets = phonon::assets_for_profile(prof_id).unwrap_or_default();
+                    for enc in ["opus", "wav"] {
+                        let mut sem = Map::new();
+                        sem.insert("sample_rate".into(), json!(phonon::SAMPLE_RATE));
+                        sem.insert("temperature".into(), json!(0.3));
+                        sem.insert("seed".into(), json!(42));
+                        sem.insert("encoding".into(), json!(enc));
+                        sem.insert("text_normalization".into(), json!(reading::PROFILE));
+                        let mut opt_vals = BTreeMap::new();
+                        opt_vals.insert("encoding".into(), enc.into());
+                        profiles.push(ProfileEntry {
+                            profile_id: prof_id.into(),
+                            adapter_id: ADAPTER.into(),
+                            adapter_version: VERSION.into(),
+                            model_assets: assets.clone(),
+                            semantic_settings: sem,
+                            default_runtime_hints: Some(RuntimeHints {
+                                num_threads: Some(4),
+                                accelerator: Some(Accelerator::Cpu),
+                                ..Default::default()
+                            }),
+                            languages: Some(langs.clone()),
+                            features: Some(base_features(op_id, prof_id)),
+                            pack: Some(pack_def.clone()),
+                            option_values: Some(opt_vals),
+                            licences: Some(lics.clone()),
+                        });
+                    }
+                }
             }
 
             // Optional GPL-3.0 Piper French VITS (only when built with `--features piper`)
@@ -997,9 +1107,12 @@ struct ParsedSettings {
 fn parse_settings(p: &ExecutionProfile) -> Result<ParsedSettings> {
     let m = &p.semantic_settings;
     let eng = engine_for_profile(p)?;
-    let neural = matches!(eng, "supertonic3" | "piper-vits");
+    let neural = matches!(eng, "supertonic3" | "piper-vits" | "phonon");
     if eng == "supertonic3" {
         supertonic::options(p)?;
+    } else if eng == "phonon" {
+        #[cfg(feature = "phonon")]
+        phonon::options(p)?;
     } else if eng == "piper-vits" {
         #[cfg(feature = "piper")]
         piper::options(p)?;
@@ -1059,7 +1172,13 @@ fn parse_settings(p: &ExecutionProfile) -> Result<ParsedSettings> {
 
     let sample_rate = integer(
         "sample_rate",
-        if neural { 44100 } else { 22050 },
+        if eng == "phonon" {
+            24000
+        } else if neural {
+            44100
+        } else {
+            22050
+        },
         8000,
         48000,
     )?;
@@ -1255,6 +1374,8 @@ fn profile_hash(store: &Store, p: &ExecutionProfile) -> Result<String> {
             c
         }
         "supertonic3" => supertonic::identity(store, p)?,
+        #[cfg(feature = "phonon")]
+        "phonon" => phonon::identity(p)?,
         #[cfg(feature = "piper")]
         "piper-vits" => piper::identity(store, p)?,
         _ => json!({ "diagnostic_version": 2 }),
@@ -1731,6 +1852,18 @@ fn prepare_inner(
             "Supertonic supports exact en/fr language tags",
         ));
     }
+    #[cfg(feature = "phonon")]
+    if eng == "phonon"
+        && !language_listed(
+            phonon::languages_for_profile(&profile.profile_id),
+            effective_lang,
+        )
+    {
+        return Err(WireError::unsupported(format!(
+            "Phonon profile {} does not support language '{effective_lang}'",
+            profile.profile_id
+        )));
+    }
     if eng != "supertonic3" && eng != "diagnostic" && !v_primary.eq_ignore_ascii_case(u_primary) {
         return Err(WireError::unsupported(format!(
             "voice language '{voice_lang}' does not match utterance language '{effective_lang}'"
@@ -1771,6 +1904,19 @@ fn prepare_inner(
         if text.len() > 4096 || text.contains('\0') {
             return Err(WireError::resource_exhausted(
                 "Supertonic utterance limited to 4096 UTF-8 bytes without NUL",
+            ));
+        }
+    }
+    #[cfg(feature = "phonon")]
+    if eng == "phonon" {
+        phonon::validate_assets(profile)?;
+        let preset = voice["preset_id"]
+            .as_str()
+            .ok_or_else(|| WireError::invalid_input("voice preset_id must be string"))?;
+        phonon::validate_preset(profile, preset)?;
+        if text.len() > 4096 || text.contains('\0') {
+            return Err(WireError::resource_exhausted(
+                "Phonon utterance limited to 4096 UTF-8 bytes without NUL",
             ));
         }
     }
@@ -1877,6 +2023,15 @@ fn prepare_inner(
         resolved.entry("num_steps").or_insert(json!(opts.steps));
         resolved.entry("speed").or_insert(json!(1.0));
         resolved.entry("seed").or_insert(json!(opts.seed));
+    } else if eng == "phonon" {
+        #[cfg(feature = "phonon")]
+        {
+            let opts = phonon::options(profile)?;
+            resolved
+                .entry("temperature")
+                .or_insert(json!(f64::from(opts.temperature)));
+            resolved.entry("seed").or_insert(json!(opts.seed));
+        }
     } else if eng == "piper-vits" {
         #[cfg(feature = "piper")]
         {
@@ -2205,6 +2360,16 @@ fn synth_raw_pcm(
             speed_override.map(|s| s as f32),
             cancel,
         )?,
+        #[cfg(feature = "phonon")]
+        "phonon" => phonon::synthesize(
+            store,
+            active_preset,
+            language,
+            engine_text,
+            profile,
+            speed_override.map(|s| s as f32),
+            cancel,
+        )?,
         #[cfg(feature = "piper")]
         "piper-vits" => piper::synthesize(
             store,
@@ -2337,11 +2502,12 @@ fn master_and_encode_take(
     mastering_opts: Option<&MasteringOptions>,
     encoding: &str,
 ) -> Result<EncodedTakeAudio> {
-    let preserve_tail = if engine_id == "supertonic3" && ends_sentence(engine_text) {
-        Some(u64::from(supertonic::SENTENCE_END_PAUSE_MS))
-    } else {
-        None
-    };
+    let preserve_tail =
+        if matches!(engine_id, "supertonic3" | "phonon") && ends_sentence(engine_text) {
+            Some(u64::from(supertonic::SENTENCE_END_PAUSE_MS))
+        } else {
+            None
+        };
 
     let (mastered_pcm, lufs) = if let Some(opts) = mastering_opts {
         mastering::master_pcm(raw_pcm, raw_rate, opts, preserve_tail)
@@ -2416,7 +2582,7 @@ fn synth_take_from_render(
     let eng = engine_for_profile(profile)?;
     if render["engine_id"] != eng
         || render["semantic_settings"]["sample_rate"] != parsed.sample_rate
-        || (!matches!(eng, "supertonic3" | "piper-vits")
+        || (!matches!(eng, "supertonic3" | "piper-vits" | "phonon")
             && render["semantic_settings"]["rate_wpm"] != parsed.rate_wpm)
         || render["semantic_settings"]["voice_binding_version"] != parsed.voice_binding_version
         || render["semantic_settings"]["profile_hash"] != profile_hash(store, profile)?
