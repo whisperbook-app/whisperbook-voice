@@ -1,6 +1,6 @@
 {
   "pack_id": "piper-fr-siwis-tom-v1",
-  "profile_id": "piper-fr-v1",
+  "profile_id": "piper-fr-v2",
   "engine_id": "piper-vits",
   "runtime": "sherpa-onnx",
   "runtime_version": "1.13.8",
@@ -21,7 +21,7 @@
       "archive_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-fr_FR-siwis-medium.tar.bz2",
       "archive": {
         "schema_id": "whisperbook.model_asset",
-        "schema_version": 1,
+        "schema_version": 2,
         "sha256": "375909aa30842b3a4efa10b1beb1d761af792960ae6873b4d53889f96c66195b",
         "media_type": "application/octet-stream",
         "byte_length": 67207459
@@ -1838,7 +1838,7 @@
       "archive_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-fr_FR-tom-medium.tar.bz2",
       "archive": {
         "schema_id": "whisperbook.model_asset",
-        "schema_version": 1,
+        "schema_version": 2,
         "sha256": "3d8258ef8466b5d5f2cc46c06e1415d3d01c9cbaeed8b6d5b3d152073672472c",
         "media_type": "application/octet-stream",
         "byte_length": 67202955

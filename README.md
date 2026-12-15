@@ -20,7 +20,7 @@ Voice turns a planned Whisperbook script into speech, utterance timings and WAV 
 
 </details>
 
-Engine profiles include Supertonic 3, French Piper, macOS `say`, external native engines and host-side Android TTS. The diagnostic profile generates a test tone. This is release 1.4.0, the line the Android app pins. Earlier work on block languages, per-utterance language and `read_as` that never shipped is kept as the tag [archive/voice-reading-v2](https://github.com/whisperbook-app/whisperbook-voice/tree/archive/voice-reading-v2).
+Engine profiles include Supertonic 3, French Piper, macOS `say`, external native engines and host-side Android TTS. The diagnostic profile generates a test tone. This is release 1.5.0. It adds the reading policy `enfr-reading-v2`, which reads French titles in English text, and still runs profiles pinned 1.4.0, the version the Android app pins. Earlier work on block languages, per-utterance language and `read_as` that never shipped is kept as the tag [archive/voice-reading-v2](https://github.com/whisperbook-app/whisperbook-voice/tree/archive/voice-reading-v2).
 
 ## Build and test
 
